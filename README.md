@@ -43,7 +43,7 @@ rules.
 | Redis | `CLUSTER FAILOVER` to this node's replica when this node is a master | Leave the role where it is | |
 | HAProxy | Mask keepalived, then haproxy, when this host holds the VIP | Unmask haproxy, then keepalived | |
 | GitLab | | | Registry dump, config tar, application tar |
-| Kafka, Consul, Vault, MinIO, Elasticsearch, Kong, NFS, nginx, monitor, runners | Health checks only | | |
+| Kafka, Consul, Vault, MinIO, Elasticsearch, Kong, NFS, nginx, Nexus, monitor, runners | Health checks only | | |
 
 ## Checks
 

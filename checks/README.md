@@ -19,6 +19,7 @@ export. Asking for a role that is not installed blocks.
 | `kong.sh` | Kong | `kong-enterprise-edition.service` or `kong.service` is loaded |
 | `nfs.sh` | NFS server | `exportfs` shows an export |
 | `nginx.sh` | nginx | `nginx.service` is loaded |
+| `nexus.sh` | Nexus Repository | a `nexus*` unit is listed, or `/opt/sonatype/nexus` exists |
 | `postgres.sh` | PostgreSQL | a `postgresql*` unit is listed |
 | `monitor.sh` | Monitor | a Prometheus or Grafana container is listed |
 | `runner.sh` | GitLab Runner | `gitlab-runner.service` is loaded |
