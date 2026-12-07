@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# Kafka KRaft checks. The quorum command is MetadataQuorumCommand.
+# ssl-client.properties cannot be passed through as --command-config:
+# it says security.protocol=SSL and trusts /opt/kafka/ssl/kafka.p12.
+# The broker certificate is /opt/kafka/ssl/kafka.keystore.p12.
+# kafka_server_jaas.conf has KafkaServer and no KafkaClient section, so
+# the login is copied out of that section. Java is started with sudo
+# because NOEXEC cannot run kafka-metadata-quorum.sh.
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	root="$(cd "$(dirname "$0")/.." && pwd)"
+	phase="${1:-}"
+	shift || true
+	exec "$root/va-check.sh" ${phase:+"$phase"} --role kafka "$@"
+fi
+
+kafka_matches() {
+	unit_loaded kafka.service
+}
+
+kafka_broker_file() {
+	sudo awk -F= '
+		$0 ~ /^[[:space:]]*#/ { next }
+		$1 ~ /^[[:space:]]*(node\.id|process\.roles|controller\.quorum\.voters|log\.dirs|advertised\.listeners)$/ {
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+			print $1 "=" $2
+		}
+	' /opt/kafka/config/kraft/server.properties >"$ARTIFACT_DIR/kafka-broker.txt"
+}
+
+kafka_prop() {
+	local key="$1"
+	awk -F= -v k="$key" '$1 == k { print substr($0, index($0, "=") + 1); exit }' \
+		"$ARTIFACT_DIR/kafka-broker.txt"
+}
+
+kafka_write_client() {
+	local cfg="$1"
+	sudo awk '
+		function val(s) {
+			x = s
+			sub(/^[^=]*=/, "", x)
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", x)
+			gsub(/^"|"$/, "", x)
+			return x
+		}
+		FILENAME ~ /ssl-client\.properties$/ && $0 ~ /^[[:space:]]*ssl\.keystore\.password[[:space:]]*=/ { kp = val($0) }
+		FILENAME ~ /ssl-client\.properties$/ && $0 ~ /^[[:space:]]*ssl\.key\.password[[:space:]]*=/ { kkp = val($0) }
+		FILENAME ~ /server\.properties$/ && $0 ~ /^[[:space:]]*ssl\.keystore\.password[[:space:]]*=/ { bp = val($0) }
+		FILENAME ~ /kafka_server_jaas\.conf$/ && $0 ~ /KafkaServer/ { inks = 1 }
+		inks && $0 ~ /username=/ { user = val($0) }
+		inks && $0 ~ /^[[:space:]]*password=/ { pass = val($0) }
+		inks && $0 ~ /};/ { inks = 0 }
+		END {
+			if (user == "" || pass == "" || bp == "") exit 2
+			print "security.protocol=SASL_SSL"
+			print "sasl.mechanism=PLAIN"
+			print "sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username=\"" user "\" password=\"" pass "\";"
+			print "ssl.keystore.type=PKCS12"
+			print "ssl.keystore.location=/opt/kafka/ssl/kafka.p12"
+			print "ssl.keystore.password=" kp
+			if (kkp != "") print "ssl.key.password=" kkp
+			print "ssl.truststore.type=PKCS12"
+			print "ssl.truststore.location=/opt/kafka/ssl/kafka.keystore.p12"
+			print "ssl.truststore.password=" bp
+		}
+	' /opt/kafka/config/ssl-client.properties \
+		/opt/kafka/config/kraft/server.properties \
+		/opt/kafka/config/kafka_server_jaas.conf >"$cfg"
+}
+
+kafka_java() {
+	local cfg="$1"
+	shift
+	local -a prefix
+	prefix=()
+	if command -v timeout >/dev/null 2>&1; then
+		prefix=(timeout 90)
+	fi
+	"${prefix[@]}" sudo /usr/bin/java -cp '/opt/kafka/libs/*' \
+		-Dlog4j.configuration=file:/opt/kafka/config/tools-log4j.properties \
+		org.apache.kafka.tools.MetadataQuorumCommand \
+		--bootstrap-server "$KAFKA_BOOTSTRAP" \
+		--command-config "$cfg" \
+		"$@"
+}
+
+kafka_parse_quorum() {
+	local src="$1"
+	awk '
+		function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+		/^ClusterId:/ { print "cluster_id=" trim(substr($0, index($0, ":") + 1)) }
+		/^LeaderId:/ { print "leader_id=" trim(substr($0, index($0, ":") + 1)) }
+		/^MaxFollowerLag:/ { print "lag=" trim(substr($0, index($0, ":") + 1)) }
+		/^CurrentVoters:/ {
+			line = $0
+			while (match(line, /"id":[ ]*[0-9]+/)) {
+				id = substr(line, RSTART, RLENGTH)
+				gsub(/[^0-9]/, "", id)
+				print "voter=" id
+				line = substr(line, RSTART + RLENGTH)
+			}
+		}
+	' "$src" >"$ARTIFACT_DIR/kafka-quorum-fields.txt"
+}
+
+kafka_judge_local() {
+	local node voters logdir adv
+	node="$(kafka_prop node.id)"
+	voters="$(kafka_prop controller.quorum.voters)"
+	logdir="$(kafka_prop log.dirs)"
+	adv="$(kafka_prop advertised.listeners)"
+	[[ -n "$node" && -n "$voters" ]] || {
+		note_block "kraft/server.properties is missing node.id or controller.quorum.voters"
+		return 1
+	}
+	note_pass "kafka node.id $node"
+	printf '%s\n' "$voters" | tr ',' '\n' | sed -n 's/^\([0-9][0-9]*\)@.*/\1/p' | sort -n >"$ARTIFACT_DIR/kafka-configured-voters.txt"
+	if grep -qx "$node" "$ARTIFACT_DIR/kafka-configured-voters.txt"; then
+		note_pass "node.id $node is in the voter list"
+	else
+		note_block "node.id $node is not in controller.quorum.voters"
+	fi
+	KAFKA_BOOTSTRAP="${adv#SASL_SSL://}"
+	if [[ -z "$KAFKA_BOOTSTRAP" || "$KAFKA_BOOTSTRAP" == "$adv" ]]; then
+		note_block "advertised.listeners has no SASL_SSL address"
+		return 1
+	fi
+	note_pass "kafka bootstrap $KAFKA_BOOTSTRAP"
+	if [[ -n "$logdir" ]]; then
+		df -Pk "$logdir" >"$ARTIFACT_DIR/kafka-data-df.txt" 2>&1 || note_block "cannot read disk for $logdir"
+		awk 'NR > 1 && ($4 + 0) < 2097152 { exit 1 }' "$ARTIFACT_DIR/kafka-data-df.txt" ||
+			note_block "kafka data directory $logdir has under 2 GiB free"
+	fi
+	if unit_active kafka.service; then
+		note_pass "kafka.service is active"
+	else
+		note_block "kafka.service is not active"
+	fi
+	local user
+	user="$(systemctl show kafka.service -p User --value 2>/dev/null || true)"
+	if [[ "$user" == "kafka" ]]; then
+		note_pass "kafka.service runs as kafka"
+	else
+		note_block "kafka.service user is ${user:-empty}"
+	fi
+	return 0
+}
+
+kafka_judge_status() {
+	local lag count configured
+	lag="$(awk -F= '$1 == "lag" { print $2; exit }' "$ARTIFACT_DIR/kafka-quorum-fields.txt")"
+	awk -F= '$1 == "voter" { print $2 }' "$ARTIFACT_DIR/kafka-quorum-fields.txt" | sort -n >"$ARTIFACT_DIR/kafka-live-voters.txt"
+	count="$(wc -l <"$ARTIFACT_DIR/kafka-live-voters.txt" | tr -d ' ')"
+	configured="$(wc -l <"$ARTIFACT_DIR/kafka-configured-voters.txt" | tr -d ' ')"
+	if [[ "$count" -eq 0 ]]; then
+		note_block "quorum status did not list any voters"
+		return 1
+	fi
+	note_pass "quorum reports $count voters"
+	if [[ "$count" -ne "$configured" ]]; then
+		note_block "live voters ($count) do not match configured voters ($configured)"
+	else
+		note_pass "live voters match the configured voter list"
+	fi
+	if [[ "$lag" == "0" ]]; then
+		note_pass "kafka follower lag is 0"
+	else
+		note_block "kafka follower lag is ${lag:-unknown}"
+	fi
+	local majority remaining
+	majority=$((configured / 2 + 1))
+	remaining=$((count - 1))
+	if [[ "$remaining" -ge "$majority" ]]; then
+		note_pass "stopping this broker still leaves a controller majority ($remaining of $configured)"
+	else
+		note_block "stopping this broker would drop the controller quorum below a majority"
+	fi
+}
+
+kafka_collect_quorum() {
+	local cfg rc
+	cfg="$(mktemp "$HOME/kafka-quorum.XXXXXX")"
+	KAFKA_CFG="$cfg"
+	trap 'rm -f "${KAFKA_CFG:-}"' EXIT
+	if ! kafka_write_client "$cfg"; then
+		rm -f "$cfg"
+		note_block "could not build the Kafka client settings from /opt/kafka/config"
+		return 1
+	fi
+	info "quorum describe --status against $KAFKA_BOOTSTRAP"
+	if kafka_java "$cfg" describe --status >"$ARTIFACT_DIR/kafka-quorum-status.txt" 2>"$ARTIFACT_DIR/kafka-quorum-status.err"; then
+		note_pass "kafka quorum status command succeeded"
+	else
+		rc=$?
+		rm -f "$cfg"
+		note_block "kafka quorum status command failed with exit $rc"
+		return 1
+	fi
+	kafka_parse_quorum "$ARTIFACT_DIR/kafka-quorum-status.txt"
+	kafka_judge_status || true
+	if kafka_java "$cfg" describe --replication >"$ARTIFACT_DIR/kafka-quorum-replication.txt" 2>"$ARTIFACT_DIR/kafka-quorum-replication.err"; then
+		note_pass "kafka replication description succeeded"
+	else
+		note_block "kafka replication description failed"
+	fi
+	rm -f "$cfg"
+}
+
+kafka_pre() {
+	KAFKA_BOOTSTRAP=""
+	kafka_broker_file || {
+		note_block "cannot read /opt/kafka/config/kraft/server.properties"
+		return 0
+	}
+	kafka_judge_local || return 0
+	kafka_collect_quorum || true
+}
+
+kafka_post() {
+	KAFKA_BOOTSTRAP=""
+	kafka_broker_file || {
+		note_block "cannot read /opt/kafka/config/kraft/server.properties"
+		return 0
+	}
+	kafka_judge_local || return 0
+	kafka_collect_quorum || true
+	if [[ -f "$PRE_DIR/kafka-quorum-fields.txt" && -f "$ARTIFACT_DIR/kafka-quorum-fields.txt" ]]; then
+		local pre_id post_id
+		pre_id="$(awk -F= '$1 == "cluster_id" { print $2; exit }' "$PRE_DIR/kafka-quorum-fields.txt")"
+		post_id="$(awk -F= '$1 == "cluster_id" { print $2; exit }' "$ARTIFACT_DIR/kafka-quorum-fields.txt")"
+		if [[ -n "$pre_id" && "$pre_id" == "$post_id" ]]; then
+			note_pass "kafka cluster id unchanged"
+		else
+			note_block "kafka cluster id changed from ${pre_id:-missing} to ${post_id:-missing}"
+		fi
+		if [[ -f "$PRE_DIR/kafka-live-voters.txt" ]]; then
+			compare_line_sets "kafka voters" "$PRE_DIR/kafka-live-voters.txt" "$ARTIFACT_DIR/kafka-live-voters.txt"
+		fi
+	fi
+}

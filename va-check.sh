@@ -1,0 +1,356 @@
+#!/usr/bin/env bash
+# Pre and post checks for a manual dnf upgrade and reboot.
+# backup writes recovery copies. prepare and resume move work off a node
+# before that manual dnf and reboot, then put it back where the role allows.
+# pre stays read-only. GitLab is the role that has a backup.
+# Copy this file, lib.sh, checks/host.sh, and the role files for the
+# server you are patching.
+#
+#   ./va-check.sh pre
+#   ./va-check.sh prepare
+#   ./va-check.sh backup
+#   # dnf upgrade and reboot stay manual
+#   ./va-check.sh post ~/patch-gate/<directory printed by pre>
+#   ./va-check.sh resume
+
+set -u -o pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=lib.sh
+source "$ROOT/lib.sh"
+# shellcheck source=checks/host.sh
+source "$ROOT/checks/host.sh"
+
+SHOW_USAGE=false
+ONLY_ROLES=""
+TARGET_NODE=""
+VA_ROOT="${VA_ROOT:-$HOME/patch-gate}"
+
+die() {
+	err "$*"
+	exit 2
+}
+
+cmd_help() {
+	local scr
+	scr="$(basename "$0")"
+	cat <<EOF
+Usage:
+  $scr pre [--role NAME]
+  $scr prepare [--role NAME] [--node NODE]
+  $scr backup [--role NAME]
+  $scr post <pre-artifact-directory> [--role NAME]
+  $scr resume [--role NAME] [--node NODE]
+  $scr --help
+
+Commands:
+  pre             record host and role health, then print the artifact path
+  prepare         move work off this host before the manual dnf and reboot
+                  Kubernetes: from a master, drain the named node. A master
+                  node is snapshotted first, and etcd leadership moves off it
+                  Redis: fail over when this node is a cluster master
+                  HAProxy: mask keepalived and haproxy when this host holds a VIP
+  backup          write recovery copies for installed roles that define one
+                  GitLab writes the registry dump, the config tar, and the
+                  application tar. pre does not write those copies
+  post            compare the host with a pre artifact after your reboot
+  resume          uncordon a Ready Kubernetes node, or unmask haproxy and keepalived
+                  Redis is left on the role it has after reboot
+
+The script does not run dnf and does not reboot.
+prepare does not fail a Redis replica back. A Kubernetes master is drained
+only after its etcd snapshot, and only while no other master is cordoned.
+sudo is NOEXEC on these servers. Role commands call one binary at a time.
+The GitLab backup command sudo's the omnibus gitlab-backup and gitlab-ctl
+programs. Those are the commands that write the three archives.
+
+Options:
+  --role NAME     run only this role. pre and post still run the host checks
+                  (repeat the flag for a second role)
+  --node NODE     Kubernetes node to cordon or uncordon. Run this on a master.
+  --help          show this help
+
+Examples:
+  $scr pre
+  $scr pre --role kafka
+  $scr prepare
+  $scr prepare --node worker-1.example
+  $scr prepare --node master-1.example
+  $scr backup
+  $scr post ~/patch-gate/kafka1-20261206T180000Z
+  $scr resume --node worker-1.example
+
+Copy onto a Kafka server:
+  va-check.sh  lib.sh  checks/host.sh  checks/kafka.sh
+
+A combined host needs every role file that is installed there.
+Copying the whole checks directory is safe: a role runs only when its
+unit or process is present.
+EOF
+}
+
+parse_args() {
+	REMAINING=()
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		-h | --help)
+			SHOW_USAGE=true
+			shift
+			;;
+		--role)
+			shift
+			[[ $# -gt 0 ]] || die "--role needs a name"
+			ONLY_ROLES="${ONLY_ROLES} $1"
+			shift
+			;;
+		--node)
+			shift
+			[[ $# -gt 0 ]] || die "--node needs a node name"
+			[[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "--node has an unexpected character"
+			TARGET_NODE="$1"
+			shift
+			;;
+		--)
+			shift
+			while [[ $# -gt 0 ]]; do
+				REMAINING+=("$1")
+				shift
+			done
+			;;
+		-*)
+			die "unknown option: $1"
+			;;
+		*)
+			REMAINING+=("$1")
+			shift
+			;;
+		esac
+	done
+}
+
+want_role() {
+	local name="$1"
+	[[ -z "${ONLY_ROLES// /}" ]] && return 0
+	case " ${ONLY_ROLES} " in
+	*" ${name} "*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+load_roles() {
+	local f base
+	for f in "$ROOT"/checks/*.sh; do
+		base="$(basename "$f")"
+		[[ "$base" == "host.sh" ]] && continue
+		# shellcheck source=/dev/null
+		source "$f"
+	done
+}
+
+run_roles() {
+	local phase="$1"
+	local f base fn
+	for f in "$ROOT"/checks/*.sh; do
+		base="$(basename "$f" .sh)"
+		[[ "$base" == "host" ]] && continue
+		fn="${base}_matches"
+		if ! declare -F "$fn" >/dev/null; then
+			note_review "$base has no ${base}_matches function"
+			continue
+		fi
+		want_role "$base" || continue
+		if "$fn"; then
+			header "Role $base"
+			if [[ "$phase" == "pre" ]]; then
+				"${base}_pre"
+			else
+				"${base}_post"
+			fi
+		elif [[ -n "${ONLY_ROLES// /}" ]]; then
+			note_block "$base was requested but is not present on this host"
+		fi
+	done
+}
+
+# Roles with no function for this action stay quiet. A requested missing role blocks.
+# backup with no match is a review. prepare and resume with no match pass,
+# because Kafka, Consul, and Vault have nothing to move.
+run_role_action() {
+	local action="$1"
+	local quiet_pass="$2"
+	local f base fn ran=0
+	for f in "$ROOT"/checks/*.sh; do
+		base="$(basename "$f" .sh)"
+		[[ "$base" == "host" ]] && continue
+		fn="${base}_matches"
+		declare -F "$fn" >/dev/null || continue
+		declare -F "${base}_${action}" >/dev/null || continue
+		want_role "$base" || continue
+		if "$fn"; then
+			header "Role $base $action"
+			"${base}_${action}"
+			ran=1
+		elif [[ -n "${ONLY_ROLES// /}" ]]; then
+			note_block "$base was requested but is not present on this host"
+			ran=1
+		fi
+	done
+	if [[ "$ran" -eq 0 ]]; then
+		if [[ "$quiet_pass" == "pass" ]]; then
+			note_pass "no installed role needs $action on this host"
+		else
+			note_review "no installed role has a $action command on this host"
+		fi
+	fi
+}
+
+begin_pre() {
+	local host stamp
+	host="$(hostname -s)"
+	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+	ARTIFACT_DIR="$VA_ROOT/${host}-${stamp}"
+	mkdir -p "$ARTIFACT_DIR"
+	printf '%s\n' "pre" >"$ARTIFACT_DIR/phase"
+	date -u +%Y-%m-%dT%H:%M:%SZ >"$ARTIFACT_DIR/started-at"
+	: >"$ARTIFACT_DIR/results.tsv"
+}
+
+begin_stamp() {
+	local phase="$1" host stamp
+	host="$(hostname -s)"
+	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+	ARTIFACT_DIR="$VA_ROOT/${host}-${phase}-${stamp}"
+	mkdir -p "$ARTIFACT_DIR"
+	printf '%s\n' "$phase" >"$ARTIFACT_DIR/phase"
+	date -u +%Y-%m-%dT%H:%M:%SZ >"$ARTIFACT_DIR/started-at"
+	: >"$ARTIFACT_DIR/results.tsv"
+	if [[ -n "$TARGET_NODE" ]]; then
+		printf '%s\n' "$TARGET_NODE" >"$ARTIFACT_DIR/target-node.txt"
+	fi
+}
+
+begin_post() {
+	local pre_arg="$1" host stamp
+	[[ -d "$pre_arg" ]] || die "pre artifact directory not found: $pre_arg"
+	PRE_DIR="$(cd "$pre_arg" && pwd)"
+	[[ -f "$PRE_DIR/boot_id" ]] || die "pre artifact is missing boot_id: $PRE_DIR"
+	host="$(hostname -s)"
+	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+	ARTIFACT_DIR="$VA_ROOT/${host}-post-${stamp}"
+	mkdir -p "$ARTIFACT_DIR"
+	printf '%s\n' "post" >"$ARTIFACT_DIR/phase"
+	printf '%s\n' "$PRE_DIR" >"$ARTIFACT_DIR/pre-artifact"
+	date -u +%Y-%m-%dT%H:%M:%SZ >"$ARTIFACT_DIR/started-at"
+	: >"$ARTIFACT_DIR/results.tsv"
+}
+
+print_banner() {
+	header "patch-gate ($VA_PHASE)"
+	info "host      $(hostname -s)"
+	info "artifact  $ARTIFACT_DIR"
+	if [[ -n "$PRE_DIR" ]]; then
+		info "pre       $PRE_DIR"
+	fi
+	if [[ -n "${ONLY_ROLES// /}" ]]; then
+		info "roles     ${ONLY_ROLES# }"
+	fi
+	if [[ -n "$TARGET_NODE" ]]; then
+		info "node      $TARGET_NODE"
+	fi
+}
+
+cmd_pre() {
+	VA_PHASE="pre"
+	begin_pre
+	print_banner
+	load_roles
+	host_pre
+	run_roles pre
+	summary_exit
+}
+
+cmd_backup() {
+	VA_PHASE="backup"
+	begin_stamp backup
+	print_banner
+	load_roles
+	run_role_action backup review
+	summary_exit
+}
+
+cmd_prepare() {
+	VA_PHASE="prepare"
+	begin_stamp prepare
+	print_banner
+	load_roles
+	run_role_action prepare pass
+	summary_exit
+}
+
+cmd_resume() {
+	VA_PHASE="resume"
+	begin_stamp resume
+	print_banner
+	load_roles
+	run_role_action resume pass
+	summary_exit
+}
+
+cmd_post() {
+	local pre_arg="${1:-}"
+	[[ -n "$pre_arg" ]] || die "post needs the pre artifact directory"
+	VA_PHASE="post"
+	begin_post "$pre_arg"
+	print_banner
+	load_roles
+	host_post
+	run_roles post
+	summary_exit
+}
+
+cmd_self_test() {
+	local tmp pre post
+	tmp="$(mktemp -d "${TMPDIR:-/tmp}/va-check-test.XXXXXX")"
+	ARTIFACT_DIR="$tmp"
+	: >"$ARTIFACT_DIR/results.tsv"
+	pre="$tmp/pre-listeners.txt"
+	post="$tmp/post-listeners.txt"
+	printf '%s\n' "LISTEN 0.0.0.0:22" "LISTEN 0.0.0.0:9093" >"$pre"
+	printf '%s\n' "LISTEN 0.0.0.0:22" "LISTEN 0.0.0.0:9094" >"$post"
+	compare_line_sets "listeners" "$pre" "$post"
+	[[ "$CHECK_BLOCK" -eq 1 ]] || die "self-test expected one blocked listener"
+	[[ "$CHECK_REVIEW" -eq 1 ]] || die "self-test expected one review listener"
+	rm -rf "$tmp"
+	echo "  ok    self-test"
+}
+
+main() {
+	local cmd="${1:-}"
+	if [[ -z "$cmd" ]]; then
+		cmd_help
+		exit 2
+	fi
+	shift
+	parse_args "$@"
+	if $SHOW_USAGE; then
+		cmd_help
+		exit 0
+	fi
+	umask 077
+	case "$cmd" in
+	pre) cmd_pre ;;
+	prepare) cmd_prepare ;;
+	backup) cmd_backup ;;
+	post) cmd_post "${REMAINING[0]:-}" ;;
+	resume) cmd_resume ;;
+	self-test) cmd_self_test ;;
+	-h | --help) cmd_help ;;
+	*)
+		err "unknown command: $cmd"
+		cmd_help
+		exit 2
+		;;
+	esac
+}
+
+main "$@"

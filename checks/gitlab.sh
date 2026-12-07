@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# GitLab Omnibus.
+# Pre and post use runit sv. sv is a binary. Readiness uses the Workhorse
+# socket: the public URL returns 404 unless the client IP is on the
+# monitoring allowlist.
+# backup is separate from pre. It sudo's the omnibus commands that write
+# the three archives: registry pg_dump, gitlab-ctl backup-etc, then
+# gitlab-backup create. It does not stop Puma or Sidekiq.
+# gitlab-backup create runs for hours. sudo_hold keeps the timestamp alive
+# until the archive is checked. A timed-out password is not a missing tar.
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	root="$(cd "$(dirname "$0")/.." && pwd)"
+	phase="${1:-}"
+	shift || true
+	exec "$root/va-check.sh" ${phase:+"$phase"} --role gitlab "$@"
+fi
+
+gitlab_matches() {
+	unit_loaded gitlab-runsvdir.service || [[ -d /opt/gitlab/service ]]
+}
+
+gitlab_collect() {
+	local sv="/opt/gitlab/embedded/bin/sv"
+	local name down=""
+	if unit_loaded gitlab-runsvdir.service; then
+		if unit_active gitlab-runsvdir.service; then
+			note_pass "gitlab-runsvdir.service is active"
+		else
+			note_block "gitlab-runsvdir.service is not active"
+		fi
+	fi
+	if [[ ! -x "$sv" ]]; then
+		note_block "gitlab sv binary is missing at $sv"
+		return 0
+	fi
+	: >"$ARTIFACT_DIR/gitlab-sv.txt"
+	while IFS= read -r name; do
+		[[ -n "$name" ]] || continue
+		# The redirect stays in this shell so the artifact is operator-owned.
+		# shellcheck disable=SC2024
+		sudo "$sv" status "/opt/gitlab/service/$name" >>"$ARTIFACT_DIR/gitlab-sv.txt" 2>&1 || true
+	done < <(sudo ls /opt/gitlab/service 2>/dev/null || true)
+	if [[ ! -s "$ARTIFACT_DIR/gitlab-sv.txt" ]]; then
+		note_block "gitlab service directory produced no sv status"
+		return 0
+	fi
+	down="$(grep -v '^run:' "$ARTIFACT_DIR/gitlab-sv.txt" || true)"
+	if [[ -n "$down" ]]; then
+		note_block "gitlab services not running: $(printf '%s' "$down" | tr '\n' ' ')"
+	else
+		note_pass "gitlab services are run"
+	fi
+	local socket="/var/opt/gitlab/gitlab-workhorse/sockets/socket"
+	local code why
+	printf '%s\n' "http://localhost/-/readiness?all=1" >"$ARTIFACT_DIR/gitlab-url.txt"
+	if ! sudo test -S "$socket"; then
+		note_review "gitlab workhorse socket is missing at $socket"
+		return 0
+	fi
+	code="$(sudo curl --noproxy '*' --unix-socket "$socket" -sS -o /dev/null -w '%{http_code}' \
+		--connect-timeout 5 --max-time 20 \
+		'http://localhost/-/readiness?all=1' \
+		2>"$ARTIFACT_DIR/gitlab-ready.err" || true)"
+	printf '%s\n' "$code" >"$ARTIFACT_DIR/gitlab-ready.code"
+	if [[ "$code" == "200" ]]; then
+		note_pass "gitlab readiness returned 200"
+	else
+		why="$(head -n 1 "$ARTIFACT_DIR/gitlab-ready.err" 2>/dev/null || true)"
+		note_review "gitlab readiness returned ${code:-empty}${why:+: $why}"
+	fi
+}
+
+# One log line for a failure note. Pass last to use the final line.
+gitlab_log_line() {
+	local line
+	if [[ "${2:-}" == "last" ]]; then
+		line="$(tail -n 1 "$1" 2>/dev/null || true)"
+	else
+		line="$(head -n 1 "$1" 2>/dev/null || true)"
+	fi
+	line="${line//$'\r'/}"
+	line="${line//$'\t'/ }"
+	printf '%s' "${line:0:180}"
+}
+
+# tar -tf exit status. The listing stays off the terminal and is removed
+# after the line count. sudo_hold covers a large application archive.
+gitlab_tar_entries() {
+	local tar="$1" err="$2" list n
+	list="$(mktemp "$ARTIFACT_DIR/tar-list.XXXXXX")"
+	if ! sudo_hold -q "$list" "$err" sudo /usr/bin/tar -tf -- "$tar"; then
+		rm -f "$list"
+		printf '%s' ""
+		return 1
+	fi
+	n="$(wc -l <"$list" | tr -d ' ')"
+	rm -f "$list"
+	if [[ -z "$n" || "$n" -eq 0 ]]; then
+		printf '%s' ""
+		return 1
+	fi
+	printf '%s' "$n"
+}
+
+gitlab_record_sha256() {
+	local file="$1" out hash log="$ARTIFACT_DIR/gitlab-sha256.out" rc
+	sudo_hold -q "$log" "$ARTIFACT_DIR/gitlab-backup.sha256.err" \
+		sudo /usr/bin/sha256sum -- "$file"
+	rc=$?
+	if [[ "$rc" -ne 0 ]]; then
+		if grep -Eq 'password is required|timed out reading password' \
+			"$ARTIFACT_DIR/gitlab-backup.sha256.err"; then
+			note_block "sudo credential expired before sha256 of $file. The file was not removed."
+			return 0
+		fi
+		note_block "sha256 failed for $file"
+		return 0
+	fi
+	out="$(head -n 1 "$log" 2>/dev/null || true)"
+	hash="${out%% *}"
+	if [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+		printf '%s\n' "$out" >>"$ARTIFACT_DIR/gitlab-backup.sha256"
+		note_pass "sha256 $hash $file"
+		return 0
+	fi
+	note_block "sha256 failed for $file"
+	return 0
+}
+
+# Registry metadata is not inside the application tar. Dump it first.
+gitlab_backup_registry() {
+	local id="$1"
+	local dir="/var/opt/gitlab/va-db-${id}"
+	local dump="$dir/registry.dump"
+	local bin="/opt/gitlab/embedded/bin/pg_dump"
+	local restore="/opt/gitlab/embedded/bin/pg_restore"
+	local why n
+	printf '%s\n' "$dump" >>"$ARTIFACT_DIR/gitlab-backup-paths.txt"
+	if ! sudo /usr/bin/test -x "$bin"; then
+		note_block "pg_dump is missing at $bin"
+		return 0
+	fi
+	if sudo /usr/bin/test -e "$dir"; then
+		note_block "registry backup directory already exists: $dir"
+		return 0
+	fi
+	if ! sudo /usr/bin/mkdir -m 700 -- "$dir"; then
+		note_block "could not create $dir"
+		return 0
+	fi
+	if ! sudo /usr/bin/chown -- "$(id -un)" "$dir"; then
+		note_block "could not give $dir to $(id -un)"
+		return 0
+	fi
+	info "registry dump $dump"
+	if ! sudo_hold -q "$dump" "$ARTIFACT_DIR/gitlab-registry.err" \
+		sudo -u gitlab-psql "$bin" -w -h /var/opt/gitlab/postgresql -p 5432 -d registry -Fc; then
+		why="$(gitlab_log_line "$ARTIFACT_DIR/gitlab-registry.err")"
+		note_block "registry pg_dump failed${why:+: $why}"
+		return 0
+	fi
+	if [[ ! -s "$dump" ]]; then
+		note_block "registry dump is empty: $dump"
+		return 0
+	fi
+	if ! sudo /usr/bin/test -x "$restore"; then
+		note_block "pg_restore is missing at $restore"
+		return 0
+	fi
+	if ! "$restore" --list "$dump" >"$ARTIFACT_DIR/gitlab-registry.list" 2>"$ARTIFACT_DIR/gitlab-registry-list.err"; then
+		why="$(gitlab_log_line "$ARTIFACT_DIR/gitlab-registry-list.err")"
+		note_block "registry dump failed pg_restore --list${why:+: $why}"
+		return 0
+	fi
+	n="$(wc -l <"$ARTIFACT_DIR/gitlab-registry.list")"
+	n="${n// /}"
+	if [[ "$n" -eq 0 ]]; then
+		note_block "registry dump list is empty: $dump"
+		return 0
+	fi
+	note_pass "registry dump lists $n entries at $dump"
+	gitlab_record_sha256 "$dump"
+}
+
+gitlab_backup_config() {
+	local id="$1"
+	local dir="/var/opt/gitlab/va-config-${id}"
+	local bin="/opt/gitlab/bin/gitlab-ctl"
+	local tar="" extra="" item n why rc
+	printf '%s\n' "$dir" >>"$ARTIFACT_DIR/gitlab-backup-paths.txt"
+	if ! sudo /usr/bin/test -x "$bin"; then
+		note_block "gitlab-ctl is missing at $bin"
+		return 0
+	fi
+	if sudo /usr/bin/test -e "$dir"; then
+		note_block "config backup directory already exists: $dir"
+		return 0
+	fi
+	if ! sudo /usr/bin/mkdir -m 700 -- "$dir"; then
+		note_block "could not create $dir"
+		return 0
+	fi
+	info "config backup $dir"
+	sudo_hold "$ARTIFACT_DIR/gitlab-config.log" "$ARTIFACT_DIR/gitlab-config.log" \
+		sudo "$bin" backup-etc --backup-path "$dir"
+	rc=$?
+	if [[ "$rc" -ne 0 ]]; then
+		why="$(gitlab_log_line "$ARTIFACT_DIR/gitlab-config.log" last)"
+		note_block "gitlab-ctl backup-etc failed (exit $rc)${why:+: $why}"
+		return 0
+	fi
+	while IFS= read -r item; do
+		[[ -n "$item" ]] || continue
+		if [[ -n "$tar" ]]; then
+			extra=1
+			break
+		fi
+		tar="$item"
+	done < <(sudo /usr/bin/find "$dir" -maxdepth 1 -type f -name 'gitlab_config_*.tar' -print | sort)
+	if [[ -n "$extra" || -z "$tar" ]]; then
+		note_block "gitlab-ctl backup-etc did not leave one tar in $dir"
+		return 0
+	fi
+	n="$(gitlab_tar_entries "$tar" "$ARTIFACT_DIR/gitlab-config-tar.err")" || n=""
+	if [[ -z "$n" ]]; then
+		why="$(gitlab_log_line "$ARTIFACT_DIR/gitlab-config-tar.err")"
+		note_block "config archive failed tar -tf${why:+: $why}"
+		return 0
+	fi
+	note_pass "config archive lists $n entries at $tar"
+	printf '%s\n' "$tar" >>"$ARTIFACT_DIR/gitlab-backup-paths.txt"
+	gitlab_record_sha256 "$tar"
+}
+
+gitlab_backup_application() {
+	local id="$1"
+	local dir="/var/opt/gitlab/backups"
+	local app="${dir}/${id}_gitlab_backup.tar"
+	local bin="/opt/gitlab/bin/gitlab-backup"
+	local n why rc
+	printf '%s\n' "$app" >>"$ARTIFACT_DIR/gitlab-backup-paths.txt"
+	if ! sudo /usr/bin/test -x "$bin"; then
+		note_block "gitlab-backup is missing at $bin"
+		return 0
+	fi
+	if ! sudo /usr/bin/test -d "$dir"; then
+		note_block "gitlab backup directory is missing: $dir"
+		return 0
+	fi
+	if sudo /usr/bin/test -e "$app"; then
+		note_block "gitlab application backup already exists: $app"
+		return 0
+	fi
+	info "application backup $app"
+	info "gitlab-backup create can take hours. sudo is refreshed while it runs, so it does not ask again at the end."
+	sudo_hold "$ARTIFACT_DIR/gitlab-app.log" "$ARTIFACT_DIR/gitlab-app.log" \
+		sudo "$bin" create "BACKUP=$id"
+	rc=$?
+	if [[ "$rc" -ne 0 ]]; then
+		why="$(gitlab_log_line "$ARTIFACT_DIR/gitlab-app.log" last)"
+		note_block "gitlab-backup create failed (exit $rc)${why:+: $why}"
+		return 0
+	fi
+	sudo_file_nonempty "$app"
+	rc=$?
+	if [[ "$rc" -eq 2 ]]; then
+		note_block "sudo credential expired after gitlab-backup create. The archive was not removed: $app"
+		return 0
+	fi
+	if [[ "$rc" -ne 0 ]]; then
+		note_block "gitlab application backup is missing or empty: $app"
+		return 0
+	fi
+	info "verifying application archive"
+	n="$(gitlab_tar_entries "$app" "$ARTIFACT_DIR/gitlab-app-tar.err")" || n=""
+	if [[ -z "$n" ]]; then
+		why="$(gitlab_log_line "$ARTIFACT_DIR/gitlab-app-tar.err")"
+		note_block "application archive failed tar -tf${why:+: $why}"
+		return 0
+	fi
+	note_pass "application archive lists $n entries at $app"
+	gitlab_record_sha256 "$app"
+}
+
+# Three copies: registry dump, config tar, then the application tar.
+# A failed step does not skip the rest.
+# Puma and Sidekiq stay up. The application copy is not wrapped in a timeout.
+gitlab_backup() {
+	local id free
+	id="va-$(hostname -s)-$(date -u +%Y%m%dT%H%M%SZ)"
+	printf '%s\n' "$id" >"$ARTIFACT_DIR/gitlab-backup-id.txt"
+	: >"$ARTIFACT_DIR/gitlab-backup-paths.txt"
+	free="$(df -Pk /var | awk 'NR == 2 { print $4 }')"
+	if [[ ! "$free" =~ ^[0-9]+$ || "$free" -lt 2097152 ]]; then
+		note_block "/var has under 2 GiB free (${free:-unknown} KiB). Backup was not started."
+		return 0
+	fi
+	note_pass "/var has $free KiB free"
+	if ! sudo_ensure; then
+		note_block "sudo credential was not accepted. Backup was not started."
+		return 0
+	fi
+	info "backup id $id"
+	info "registry    /var/opt/gitlab/va-db-${id}/registry.dump"
+	info "config      /var/opt/gitlab/va-config-${id}"
+	info "application /var/opt/gitlab/backups/${id}_gitlab_backup.tar"
+	gitlab_backup_registry "$id"
+	gitlab_backup_config "$id"
+	gitlab_backup_application "$id"
+}
+
+gitlab_pre() { gitlab_collect; }
+gitlab_post() { gitlab_collect; }

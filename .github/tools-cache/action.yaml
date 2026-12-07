@@ -1,0 +1,23 @@
+---
+name: tools-cache
+description: Caches shellcheck and shfmt
+runs:
+  using: composite
+  steps:
+    - name: Cache tools
+      uses: actions/cache@v3
+      id: tools-cache
+      with:
+        path: ./tmp/bin
+        key: ${{ runner.os }}-tools-${{ hashFiles('./hack/tools.sh') }}
+
+    - name: Install tools
+      if: steps.tools-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: make tools
+
+    - name: Show version of tools
+      shell: bash
+      run: |
+        ls ./tmp/bin
+        ./hack/tools.sh version

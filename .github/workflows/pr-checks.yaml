@@ -1,0 +1,17 @@
+name: pr-checks
+
+on: # yamllint disable-line rule:truthy
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+
+      - name: Install tools
+        uses: ./.github/tools-cache
+
+      - name: shellcheck and shfmt
+        run: make lint

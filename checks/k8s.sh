@@ -1,0 +1,759 @@
+#!/usr/bin/env bash
+# Kubernetes node checks. Masters also have etcd. Workers do not.
+# Binaries are under /usr/local/bin. Readiness from this host is local:
+# kubelet, containerd, and crictl. API /readyz runs when admin.conf is present.
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	root="$(cd "$(dirname "$0")/.." && pwd)"
+	phase="${1:-}"
+	shift || true
+	exec "$root/va-check.sh" ${phase:+"$phase"} --role k8s "$@"
+fi
+
+k8s_matches() {
+	unit_loaded kubelet.service
+}
+
+k8s_version() {
+	local bin="$1" out="$2"
+	if [[ -x "$bin" ]]; then
+		"$bin" --version >"$out" 2>&1 || true
+	else
+		sudo "$bin" --version >"$out" 2>&1 || true
+	fi
+}
+
+k8s_unit() {
+	local unit="$1"
+	if unit_active "$unit"; then
+		note_pass "$unit is active"
+	else
+		note_block "$unit is not active"
+	fi
+}
+
+# crictl info pretty-prints JSON, so "type" and "status" are on different lines.
+# ready, false, or missing.
+k8s_crictl_state() {
+	awk '
+		/"type": "RuntimeReady"/ {
+			kind = "runtime"
+			if ($0 ~ /"status": true/) { ok["runtime"] = 1; kind = "" }
+			else if ($0 ~ /"status": false/) { bad["runtime"] = 1; kind = "" }
+		}
+		/"type": "NetworkReady"/ {
+			kind = "network"
+			if ($0 ~ /"status": true/) { ok["network"] = 1; kind = "" }
+			else if ($0 ~ /"status": false/) { bad["network"] = 1; kind = "" }
+		}
+		/"runtimeReady": true/ { ok["runtime"] = 1; kind = "" }
+		/"networkReady": true/ { ok["network"] = 1; kind = "" }
+		kind != "" && /"status": true/ { ok[kind] = 1; kind = "" }
+		kind != "" && /"status": false/ { bad[kind] = 1; kind = "" }
+		END {
+			if (bad["runtime"] || bad["network"]) exit 1
+			if (ok["runtime"] && ok["network"]) exit 0
+			exit 2
+		}
+	' "$1"
+}
+
+k8s_crictl() {
+	local state
+	if [[ ! -x /usr/local/bin/crictl ]]; then
+		note_review "crictl is not installed at /usr/local/bin/crictl"
+		return 0
+	fi
+	if ! sudo /usr/local/bin/crictl info >"$ARTIFACT_DIR/crictl-info.txt" 2>"$ARTIFACT_DIR/crictl-info.err"; then
+		note_review "crictl info failed"
+		return 0
+	fi
+	k8s_crictl_state "$ARTIFACT_DIR/crictl-info.txt"
+	state=$?
+	if [[ "$state" -eq 0 ]]; then
+		note_pass "containerd runtime and network are ready"
+	elif [[ "$state" -eq 1 ]]; then
+		note_block "containerd RuntimeReady or NetworkReady is false"
+	else
+		note_review "crictl info has no RuntimeReady and NetworkReady status"
+	fi
+}
+
+k8s_readyz() {
+	local code why rc
+	code="$(k8s_kubectl get --raw='/readyz' 2>"$ARTIFACT_DIR/readyz.err")"
+	rc=$?
+	if [[ "$rc" -eq 127 ]]; then
+		info "no admin.conf on this host; node Ready is checked from a master"
+		return 0
+	fi
+	code="${code//[[:space:]]/}"
+	printf '%s\n' "$code" >"$ARTIFACT_DIR/readyz.txt"
+	if [[ "$rc" -eq 0 && "$code" == "ok" ]]; then
+		note_pass "API /readyz is ok"
+	else
+		why="$(k8s_log_line "$ARTIFACT_DIR/readyz.err")"
+		note_block "API /readyz returned ${code:-empty}${why:+: $why}"
+	fi
+}
+
+# One flag from an etcd argv file. Flags are --name=value or --name<newline>value.
+k8s_etcd_opt() {
+	awk -v name="$2" '
+		$0 == "--" name { if (getline v) print v; exit }
+		index($0, "--" name "=") == 1 { print substr($0, length(name) + 4); exit }
+	' "$1"
+}
+
+k8s_unquote() {
+	local v="$1"
+	v="${v#\"}"
+	v="${v%\"}"
+	v="${v#\'}"
+	v="${v%\'}"
+	printf '%s' "$v"
+}
+
+# Value of one KEY=VALUE entry. A surrounding pair of quotes is removed.
+k8s_etcd_env_get() {
+	awk -F= -v key="$2" '
+		$1 == key {
+			print substr($0, length(key) + 2)
+			exit
+		}
+	' "$1"
+}
+
+# Keep the first value already recorded for a key.
+k8s_etcd_env_add() {
+	local line key
+	while IFS= read -r line; do
+		line="${line#export }"
+		[[ "$line" == ETCD_* ]] || continue
+		key="${line%%=*}"
+		if ! grep -q "^${key}=" "$ARTIFACT_DIR/etcd-env.txt" 2>/dev/null; then
+			printf '%s\n' "$line" >>"$ARTIFACT_DIR/etcd-env.txt"
+		fi
+	done
+}
+
+# This etcd is often started as a bare /usr/local/bin/etcd. The listen URL
+# and certificates then live in the process environment or a config file,
+# not in argv. ExecStart is also read because a /proc cmdline read can stop
+# at the first NUL.
+k8s_etcd_collect() {
+	local pid raw envfile
+	: >"$ARTIFACT_DIR/etcd-argv.txt"
+	: >"$ARTIFACT_DIR/etcd-env.txt"
+	systemctl show etcd.service -p ExecStart --value >"$ARTIFACT_DIR/etcd-execstart.txt" 2>/dev/null || true
+	awk '
+		{
+			start = index($0, "argv[]=")
+			if (start == 0) next
+			rest = substr($0, start + 7)
+			stop = index(rest, " ; ")
+			if (stop > 0) rest = substr(rest, 1, stop - 1)
+			n = split(rest, a, " ")
+			for (i = 1; i <= n; i++) if (a[i] != "") print a[i]
+		}
+	' "$ARTIFACT_DIR/etcd-execstart.txt" >"$ARTIFACT_DIR/etcd-argv.txt"
+	pid="$(systemctl show etcd.service -p MainPID --value 2>/dev/null || true)"
+	if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+		raw="$(mktemp)"
+		if [[ -r "/proc/$pid/cmdline" ]]; then
+			tr '\0' '\n' <"/proc/$pid/cmdline" >"$raw" || true
+		else
+			sudo /usr/bin/cat "/proc/$pid/cmdline" | tr '\0' '\n' >"$raw" || true
+		fi
+		if grep -q '^--' "$raw"; then
+			cp "$raw" "$ARTIFACT_DIR/etcd-argv.txt"
+		fi
+		rm -f "$raw"
+		raw="$(mktemp)"
+		if [[ -r "/proc/$pid/environ" ]]; then
+			tr '\0' '\n' <"/proc/$pid/environ" >"$raw" || true
+		else
+			sudo /usr/bin/cat "/proc/$pid/environ" | tr '\0' '\n' >"$raw" || true
+		fi
+		k8s_etcd_env_add <"$raw"
+		rm -f "$raw"
+	fi
+	systemctl show etcd.service -p Environment --value 2>/dev/null | tr ' ' '\n' | k8s_etcd_env_add || true
+	while IFS= read -r envfile; do
+		[[ -n "$envfile" ]] || continue
+		raw="$(mktemp)"
+		if [[ -r "$envfile" ]]; then
+			cat "$envfile" >"$raw" || true
+		else
+			sudo /usr/bin/cat "$envfile" >"$raw" || true
+		fi
+		k8s_etcd_env_add <"$raw"
+		rm -f "$raw"
+	done < <(systemctl show etcd.service -p EnvironmentFiles --value 2>/dev/null | awk '{
+		for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i
+	}')
+}
+
+k8s_etcd_field() {
+	local flag="$1" envkey="$2" cfgkey="$3" v
+	v="$(k8s_etcd_opt "$ARTIFACT_DIR/etcd-argv.txt" "$flag")"
+	if [[ -z "$v" && -s "$ARTIFACT_DIR/etcd-env.txt" ]]; then
+		v="$(k8s_etcd_env_get "$ARTIFACT_DIR/etcd-env.txt" "$envkey")"
+	fi
+	if [[ -z "$v" && -f "$ARTIFACT_DIR/etcd-config-keys.txt" ]]; then
+		v="$(k8s_etcd_env_get "$ARTIFACT_DIR/etcd-config-keys.txt" "$cfgkey")"
+	fi
+	k8s_unquote "$v"
+}
+
+k8s_etcd() {
+	unit_loaded etcd.service || return 0
+	k8s_unit etcd.service
+	if [[ ! -x /usr/local/bin/etcdctl ]]; then
+		note_review "etcd.service is installed and etcdctl is not at /usr/local/bin/etcdctl"
+		return 0
+	fi
+	local ca cert key urls url client_cert client_key why dir cfg
+	k8s_etcd_collect
+	ca="$(k8s_etcd_field trusted-ca-file ETCD_TRUSTED_CA_FILE ca)"
+	cert="$(k8s_etcd_field cert-file ETCD_CERT_FILE cert)"
+	key="$(k8s_etcd_field key-file ETCD_KEY_FILE key)"
+	urls="$(k8s_etcd_field listen-client-urls ETCD_LISTEN_CLIENT_URLS urls)"
+	if [[ -z "$ca" || -z "$cert" || -z "$key" || -z "$urls" ]]; then
+		cfg="$(k8s_etcd_field config-file ETCD_CONFIG_FILE "")"
+		if [[ -n "$cfg" ]] && sudo /usr/bin/test -r "$cfg"; then
+			sudo awk '
+				function unquote(v) {
+					gsub(/^["'\'']|["'\'']$/, "", v)
+					return v
+				}
+				$1 == "listen-client-urls:" { print "urls=" unquote($2) }
+				$1 == "cert-file:" { print "cert=" unquote($2) }
+				$1 == "key-file:" { print "key=" unquote($2) }
+				$1 == "trusted-ca-file:" { print "ca=" unquote($2) }
+			' "$cfg" >"$ARTIFACT_DIR/etcd-config-keys.txt" || true
+			[[ -n "$ca" ]] || ca="$(k8s_etcd_field trusted-ca-file ETCD_TRUSTED_CA_FILE ca)"
+			[[ -n "$cert" ]] || cert="$(k8s_etcd_field cert-file ETCD_CERT_FILE cert)"
+			[[ -n "$key" ]] || key="$(k8s_etcd_field key-file ETCD_KEY_FILE key)"
+			[[ -n "$urls" ]] || urls="$(k8s_etcd_field listen-client-urls ETCD_LISTEN_CLIENT_URLS urls)"
+		fi
+	fi
+	if [[ -z "$ca" || -z "$cert" || -z "$key" || -z "$urls" ]]; then
+		note_review "etcd has no listen-client-urls or certificate in its command line, environment, or config file"
+		return 0
+	fi
+	client_cert="$cert"
+	client_key="$key"
+	dir="$(dirname "$cert")"
+	if sudo /usr/bin/test -r "$dir/healthcheck-client.crt" &&
+		sudo /usr/bin/test -r "$dir/healthcheck-client.key"; then
+		client_cert="$dir/healthcheck-client.crt"
+		client_key="$dir/healthcheck-client.key"
+	fi
+	while IFS= read -r url; do
+		url="${url//[[:space:]]/}"
+		[[ "$url" == http://* || "$url" == https://* ]] || continue
+		if sudo /usr/local/bin/etcdctl \
+			--endpoints="$url" --cacert="$ca" --cert="$client_cert" --key="$client_key" \
+			endpoint health >"$ARTIFACT_DIR/etcd-health.txt" 2>"$ARTIFACT_DIR/etcd-health.err" &&
+			grep -q 'is healthy' "$ARTIFACT_DIR/etcd-health.txt"; then
+			note_pass "etcd endpoint $url is healthy"
+			return 0
+		fi
+	done < <(printf '%s\n' "$urls" | tr ',' '\n')
+	why="$(k8s_log_line "$ARTIFACT_DIR/etcd-health.err")"
+	[[ -n "$why" ]] || why="$(k8s_log_line "$ARTIFACT_DIR/etcd-health.txt")"
+	note_review "etcd is active; endpoint health failed${why:+: $why}"
+}
+
+k8s_collect() {
+	k8s_unit kubelet.service
+	k8s_unit containerd.service
+	k8s_version /usr/local/bin/containerd "$ARTIFACT_DIR/containerd-version.txt"
+	k8s_version /usr/local/bin/kubelet "$ARTIFACT_DIR/kubelet-version.txt"
+	local cver
+	cver="$(head -n 1 "$ARTIFACT_DIR/containerd-version.txt" 2>/dev/null || true)"
+	if [[ -n "$cver" ]]; then
+		note_pass "containerd $cver"
+	else
+		note_block "containerd version command produced no output"
+	fi
+	k8s_crictl
+	k8s_etcd
+	k8s_readyz
+}
+
+k8s_pre() {
+	k8s_collect
+}
+
+k8s_post() {
+	k8s_collect
+	if [[ -f "$PRE_DIR/containerd-version.txt" ]]; then
+		local pre post
+		pre="$(head -n 1 "$PRE_DIR/containerd-version.txt")"
+		post="$(head -n 1 "$ARTIFACT_DIR/containerd-version.txt")"
+		if [[ "$pre" == "$post" ]]; then
+			note_pass "containerd version unchanged"
+		else
+			note_review "containerd version changed from ${pre:-empty} to ${post:-empty}"
+		fi
+	fi
+}
+
+# kubectl with the local admin.conf. Empty output and status 127 means this
+# host cannot talk to the API. Workers do not have admin.conf.
+k8s_kubectl() {
+	local bin
+	bin="$(command -v kubectl 2>/dev/null || true)"
+	[[ -n "$bin" ]] || bin="/usr/local/bin/kubectl"
+	if [[ -r /etc/kubernetes/admin.conf ]]; then
+		"$bin" --kubeconfig /etc/kubernetes/admin.conf "$@"
+		return $?
+	fi
+	if sudo /usr/bin/test -r /etc/kubernetes/admin.conf; then
+		sudo "$bin" --kubeconfig /etc/kubernetes/admin.conf "$@"
+		return $?
+	fi
+	return 127
+}
+
+k8s_log_line() {
+	local line
+	line="$(tail -n 1 "$1" 2>/dev/null || true)"
+	line="${line//$'\r'/}"
+	line="${line//$'\t'/ }"
+	printf '%s' "${line:0:180}"
+}
+
+# One API node name. A short name matches that name or that name plus a domain.
+k8s_resolve_node() {
+	local want="$1" line count=0 found=""
+	while IFS= read -r line; do
+		[[ -n "$line" ]] || continue
+		if [[ "$line" == "$want" || "$line" == "$want".* ]]; then
+			count=$((count + 1))
+			found="$line"
+		fi
+	done < <(k8s_kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>"$ARTIFACT_DIR/k8s-nodes.err")
+	if [[ "$count" -ne 1 ]]; then
+		local why
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
+		note_block "node $want matched $count API names${why:+: $why}"
+		return 1
+	fi
+	K8S_NODE="$found"
+	printf '%s\n' "$K8S_NODE" >"$ARTIFACT_DIR/k8s-node.txt"
+	info "API node $K8S_NODE"
+}
+
+k8s_control_plane() {
+	local labels
+	# shellcheck disable=SC2016 # go-template keeps its own $k and $v
+	labels="$(k8s_kubectl get node "$1" -o go-template='{{range $k, $v := .metadata.labels}}{{$k}}{{"\n"}}{{end}}' 2>>"$ARTIFACT_DIR/k8s-nodes.err" || true)"
+	printf '%s\n' "$labels" | grep -Fxq 'node-role.kubernetes.io/control-plane' && return 0
+	printf '%s\n' "$labels" | grep -Fxq 'node-role.kubernetes.io/master' && return 0
+	return 1
+}
+
+k8s_unschedulable() {
+	k8s_kubectl get node "$1" -o jsonpath='{.spec.unschedulable}' 2>>"$ARTIFACT_DIR/k8s-nodes.err" || true
+}
+
+k8s_ready() {
+	k8s_kubectl get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>>"$ARTIFACT_DIR/k8s-nodes.err" || true
+}
+
+# etcdctl table rows. endpoint, id, is-leader, is-learner, errors.
+k8s_etcd_status_fields() {
+	awk -F'|' '
+		function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+		$0 ~ /https?:\/\// {
+			ep = trim($2); id = trim($3); leader = trim($6); learner = trim($7); err = trim($11)
+			if (ep ~ /^https?:\/\// && id ~ /^[0-9a-fA-F]+$/)
+				print ep "\t" id "\t" leader "\t" learner "\t" err
+		}
+	' "$1"
+}
+
+# etcdctl member list rows. id, status, name, client URLs, is-learner.
+k8s_etcd_member_fields() {
+	awk -F'|' '
+		function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+		$0 ~ /https?:\/\// {
+			id = trim($2); status = trim($3); name = trim($4); clients = trim($6); learner = trim($7)
+			if (id ~ /^[0-9a-fA-F]+$/)
+				print id "\t" status "\t" name "\t" clients "\t" learner
+		}
+	' "$1"
+}
+
+k8s_etcd_leader_id() {
+	local ep id leader learner err
+	while IFS=$'\t' read -r ep id leader learner err; do
+		if [[ "$leader" == "true" ]]; then
+			printf '%s' "$id"
+			return 0
+		fi
+	done < <(k8s_etcd_status_fields "$1")
+	return 1
+}
+
+# Member id for this Kubernetes node. Match the node name or a client URL host.
+# A shorter address must not match inside a longer one.
+k8s_etcd_member_id() {
+	local members="$1" node="$2" addrs="$3"
+	local id status name clients learner count=0 found="" addr matched short
+	short="${node%%.*}"
+	while IFS=$'\t' read -r id status name clients learner; do
+		[[ "$learner" == "true" || "$status" != "started" ]] && continue
+		matched=0
+		if [[ "$name" == "$node" || "$name" == "$short" ]]; then
+			matched=1
+		fi
+		while IFS= read -r addr; do
+			[[ -n "$addr" ]] || continue
+			case "$clients" in
+			*"://$addr:"* | *"://$addr/"*) matched=1 ;;
+			esac
+		done <"$addrs"
+		if [[ "$matched" -eq 1 ]]; then
+			count=$((count + 1))
+			found="$id"
+		fi
+	done <"$members"
+	[[ "$count" -eq 1 ]] || return 1
+	printf '%s' "$found"
+}
+
+# Another healthy voting member that can take leadership.
+k8s_etcd_transferee() {
+	local statusf="$1" members="$2" target="$3"
+	local ep id leader learner err mid mstatus mlearner
+	while IFS=$'\t' read -r ep id leader learner err; do
+		[[ "$id" == "$target" || "$learner" == "true" || -n "$err" ]] && continue
+		while IFS=$'\t' read -r mid mstatus _ _ mlearner; do
+			if [[ "$mid" == "$id" && "$mstatus" == "started" && "$mlearner" != "true" ]]; then
+				printf '%s' "$id"
+				return 0
+			fi
+		done <"$members"
+	done < <(k8s_etcd_status_fields "$statusf")
+	return 1
+}
+
+k8s_etcd_connect() {
+	local ca cert key urls url
+	K8S_ETCD_ARGS=()
+	if ! unit_loaded etcd.service; then
+		return 1
+	fi
+	k8s_etcd_collect
+	ca="$(k8s_etcd_field trusted-ca-file ETCD_TRUSTED_CA_FILE ca)"
+	cert="$(k8s_etcd_field cert-file ETCD_CERT_FILE cert)"
+	key="$(k8s_etcd_field key-file ETCD_KEY_FILE key)"
+	urls="$(k8s_etcd_field listen-client-urls ETCD_LISTEN_CLIENT_URLS urls)"
+	if [[ -z "$ca" || -z "$cert" || -z "$key" || -z "$urls" ]]; then
+		return 1
+	fi
+	while IFS= read -r url; do
+		url="${url//[[:space:]]/}"
+		[[ "$url" == http://* || "$url" == https://* ]] || continue
+		if sudo /usr/local/bin/etcdctl --endpoints="$url" --cacert="$ca" --cert="$cert" --key="$key" \
+			endpoint health >/dev/null 2>&1; then
+			K8S_ETCD_ARGS=(--endpoints="$url" --cacert="$ca" --cert="$cert" --key="$key")
+			return 0
+		fi
+	done < <(printf '%s\n' "$urls" | tr ',' '\n')
+	return 1
+}
+
+k8s_etcd_cmd() {
+	sudo /usr/local/bin/etcdctl "${K8S_ETCD_ARGS[@]}" "$@"
+}
+
+# Client URLs of voting members whose last status had no error.
+# etcdctl move-leader searches only the endpoints it was given, and it
+# stops if one of those endpoints fails. The local admin endpoint is not
+# enough when another member is the leader.
+k8s_etcd_voter_endpoints() {
+	local ep id leader learner err out=""
+	while IFS=$'\t' read -r ep id leader learner err; do
+		[[ "$learner" == "true" || -n "$err" ]] && continue
+		[[ "$ep" == http://* || "$ep" == https://* ]] || continue
+		if [[ -n "$out" ]]; then
+			out="$out,$ep"
+		else
+			out="$ep"
+		fi
+	done < <(k8s_etcd_status_fields "$1")
+	[[ -n "$out" ]] || return 1
+	printf '%s' "$out"
+}
+
+# Same certs as the local connection, with an explicit endpoint list.
+k8s_etcd_cmd_at() {
+	local eps="$1" arg
+	shift
+	local out=()
+	for arg in "${K8S_ETCD_ARGS[@]}"; do
+		if [[ "$arg" == --endpoints=* ]]; then
+			out+=(--endpoints="$eps")
+		else
+			out+=("$arg")
+		fi
+	done
+	sudo /usr/local/bin/etcdctl "${out[@]}" "$@"
+}
+
+# Names of other control-plane nodes that are already unschedulable.
+k8s_other_cordoned_masters() {
+	local node="$1" sel name unsched
+	: >"$ARTIFACT_DIR/k8s-control-plane.txt"
+	for sel in node-role.kubernetes.io/control-plane node-role.kubernetes.io/master; do
+		k8s_kubectl get nodes -l "$sel" \
+			-o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.unschedulable}{"\n"}{end}' \
+			>>"$ARTIFACT_DIR/k8s-control-plane.txt" 2>>"$ARTIFACT_DIR/k8s-nodes.err" || return 2
+	done
+	sort -u "$ARTIFACT_DIR/k8s-control-plane.txt" -o "$ARTIFACT_DIR/k8s-control-plane.txt"
+	while IFS=$'\t' read -r name unsched; do
+		[[ -n "$name" && "$name" != "$node" && "$unsched" == "true" ]] || continue
+		printf '%s' "$name"
+		return 0
+	done <"$ARTIFACT_DIR/k8s-control-plane.txt"
+	return 1
+}
+
+# Snapshot this member, then move leadership away when the target leads.
+# A failure returns 1 and the caller does not drain.
+k8s_prepare_master_etcd() {
+	local node="$1" free why snapdir db hash leader member transferee now alarms
+	local wait_n=0 eps leader_ep="" row_ep row_id status_bin
+	if ! k8s_etcd_connect; then
+		note_block "could not read a healthy etcd client endpoint. $node was not drained."
+		return 1
+	fi
+	if ! k8s_etcd_cmd endpoint status --cluster -w table \
+		>"$ARTIFACT_DIR/etcd-status.txt" 2>"$ARTIFACT_DIR/etcd-status.err"; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/etcd-status.err")"
+		note_block "etcd endpoint status failed${why:+: $why}. $node was not drained."
+		return 1
+	fi
+	if ! k8s_etcd_cmd member list -w table \
+		>"$ARTIFACT_DIR/etcd-members.txt" 2>"$ARTIFACT_DIR/etcd-members.err"; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/etcd-members.err")"
+		note_block "etcd member list failed${why:+: $why}. $node was not drained."
+		return 1
+	fi
+	if ! alarms="$(k8s_etcd_cmd alarm list 2>"$ARTIFACT_DIR/etcd-alarms.err")"; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/etcd-alarms.err")"
+		note_block "etcd alarm list failed${why:+: $why}. $node was not drained."
+		return 1
+	fi
+	printf '%s\n' "$alarms" >"$ARTIFACT_DIR/etcd-alarms.txt"
+	if [[ -n "${alarms//[[:space:]]/}" ]]; then
+		note_block "etcd has an alarm: ${alarms:0:180}. $node was not drained."
+		return 1
+	fi
+	k8s_etcd_status_fields "$ARTIFACT_DIR/etcd-status.txt" >"$ARTIFACT_DIR/etcd-status-fields.txt"
+	# Field 4 is the learner flag. Field 5 is the endpoint error.
+	if awk -F'\t' '$4 != "true" && $5 != "" { found = 1 } END { exit !found }' \
+		"$ARTIFACT_DIR/etcd-status-fields.txt"; then
+		note_block "an etcd voter is unhealthy. $node was not drained."
+		return 1
+	fi
+	k8s_kubectl get node "$node" -o jsonpath='{range .status.addresses[*]}{.address}{"\n"}{end}' \
+		>"$ARTIFACT_DIR/k8s-node-addresses.txt" 2>>"$ARTIFACT_DIR/k8s-nodes.err" || true
+	k8s_etcd_member_fields "$ARTIFACT_DIR/etcd-members.txt" >"$ARTIFACT_DIR/etcd-member-fields.txt"
+	if ! member="$(k8s_etcd_member_id "$ARTIFACT_DIR/etcd-member-fields.txt" "$node" "$ARTIFACT_DIR/k8s-node-addresses.txt")"; then
+		note_block "no single etcd member matches $node. $node was not drained."
+		return 1
+	fi
+	leader="$(k8s_etcd_leader_id "$ARTIFACT_DIR/etcd-status.txt" || true)"
+	if [[ -z "$leader" ]]; then
+		note_block "etcd status has no leader. $node was not drained."
+		return 1
+	fi
+	free="$(df -Pk /var/tmp | awk 'NR == 2 { print $4 }')"
+	if [[ ! "$free" =~ ^[0-9]+$ || "$free" -lt 2097152 ]]; then
+		note_block "/var/tmp has under 2 GiB free (${free:-unknown} KiB). etcd snapshot was not started. $node was not drained."
+		return 1
+	fi
+	snapdir="$(mktemp -d "/var/tmp/va-etcd-$(hostname -s)-XXXXXXXX")" || {
+		note_block "could not create the etcd snapshot directory. $node was not drained."
+		return 1
+	}
+	db="$snapdir/snapshot.db"
+	printf '%s\n' "$db" >"$ARTIFACT_DIR/etcd-snapshot-path.txt"
+	if ! k8s_etcd_cmd snapshot save "$db" >"$ARTIFACT_DIR/etcd-snapshot-save.txt" 2>&1 ||
+		! sudo /usr/bin/test -s "$db"; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/etcd-snapshot-save.txt")"
+		note_block "etcd snapshot save failed${why:+: $why}. $node was not drained."
+		return 1
+	fi
+	if [[ -x /usr/local/bin/etcdutl ]]; then
+		status_bin=/usr/local/bin/etcdutl
+	else
+		status_bin=/usr/local/bin/etcdctl
+	fi
+	if ! sudo "$status_bin" snapshot status "$db" --write-out=table \
+		>"$ARTIFACT_DIR/etcd-snapshot-status.txt" 2>"$ARTIFACT_DIR/etcd-snapshot-status.err"; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/etcd-snapshot-status.err")"
+		note_block "etcd snapshot status failed${why:+: $why}. $node was not drained."
+		return 1
+	fi
+	hash="$(sudo /usr/bin/sha256sum "$db" 2>"$ARTIFACT_DIR/etcd-snapshot-sha.err" | awk '{ print $1 }')"
+	printf '%s\n' "$hash" >"$ARTIFACT_DIR/etcd-snapshot.sha256"
+	if [[ ! "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+		note_block "etcd snapshot checksum failed. $node was not drained."
+		return 1
+	fi
+	note_pass "etcd snapshot $db sha256 $hash"
+	if [[ "$leader" != "$member" ]]; then
+		note_pass "etcd leader $leader is not $node. Leadership was not moved."
+		return 0
+	fi
+	if ! transferee="$(k8s_etcd_transferee "$ARTIFACT_DIR/etcd-status.txt" "$ARTIFACT_DIR/etcd-member-fields.txt" "$member")"; then
+		note_block "etcd has no other healthy voter to lead. $node was not drained."
+		return 1
+	fi
+	printf '%s\n' "$transferee" >"$ARTIFACT_DIR/etcd-leader-target.txt"
+	if ! eps="$(k8s_etcd_voter_endpoints "$ARTIFACT_DIR/etcd-status.txt")"; then
+		note_block "etcd has no healthy voter endpoint. $node was not drained."
+		return 1
+	fi
+	leader_ep=""
+	while IFS=$'\t' read -r row_ep row_id _ _ _; do
+		[[ "$row_id" == "$member" ]] && leader_ep="$row_ep"
+	done < <(k8s_etcd_status_fields "$ARTIFACT_DIR/etcd-status.txt")
+	case ",$eps," in
+	*",$leader_ep,"*) ;;
+	*)
+		note_block "etcd move-leader endpoints do not include the leader. $node was not drained."
+		return 1
+		;;
+	esac
+	printf '%s\n' "$eps" >"$ARTIFACT_DIR/etcd-move-leader-endpoints.txt"
+	if ! k8s_etcd_cmd_at "$eps" move-leader "$transferee" >"$ARTIFACT_DIR/etcd-move-leader.txt" 2>&1; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/etcd-move-leader.txt")"
+		note_block "etcd move-leader to $transferee failed${why:+: $why}. $node was not drained."
+		return 1
+	fi
+	now=""
+	while [[ "$wait_n" -lt 5 ]]; do
+		if k8s_etcd_cmd endpoint status --cluster -w table \
+			>"$ARTIFACT_DIR/etcd-status.txt" 2>"$ARTIFACT_DIR/etcd-status.err"; then
+			now="$(k8s_etcd_leader_id "$ARTIFACT_DIR/etcd-status.txt" || true)"
+			[[ -n "$now" && "$now" != "$member" ]] && break
+		fi
+		wait_n=$((wait_n + 1))
+		[[ "$wait_n" -lt 5 ]] && sleep 2
+	done
+	if [[ -z "$now" || "$now" == "$member" ]]; then
+		note_block "etcd leader is still $node after move-leader. $node was not drained."
+		return 1
+	fi
+	note_pass "etcd leader moved from $member to $now"
+}
+
+# Same cordon and drain for a worker and a master. DaemonSets and static pods stay.
+k8s_cordon_drain() {
+	local node="$1" rc why
+	if ! k8s_kubectl cordon "$node" >"$ARTIFACT_DIR/k8s-cordon.txt" 2>&1; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-cordon.txt")"
+		note_block "kubectl cordon failed${why:+: $why}"
+		return 0
+	fi
+	if [[ "$(k8s_unschedulable "$node")" != "true" ]]; then
+		note_block "$node is not SchedulingDisabled after cordon"
+		return 0
+	fi
+	note_pass "$node is cordoned"
+	info "draining $node. This can take up to 15 minutes."
+	k8s_kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=15m \
+		2>&1 | tee "$ARTIFACT_DIR/k8s-drain.log"
+	rc=${PIPESTATUS[0]}
+	if [[ "$rc" -ne 0 ]]; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-drain.log")"
+		note_block "kubectl drain failed (exit $rc)${why:+: $why}. $node stays cordoned."
+		return 0
+	fi
+	note_pass "$node is drained"
+}
+
+# Drain runs on a master. A worker is cordoned and drained from there.
+# A control-plane node is snapshotted first, then leadership moves when
+# that member leads. Static etcd and API pods stay.
+k8s_prepare() {
+	local why other rc
+	if [[ -z "${TARGET_NODE:-}" ]]; then
+		if unit_loaded etcd.service; then
+			note_pass "no node was named. This master was not drained."
+			info "from this master: ./va-check.sh prepare --node <node>"
+		else
+			note_pass "this worker was not drained from here"
+			info "from a master: ./va-check.sh prepare --node $(hostname -s)"
+		fi
+		return 0
+	fi
+	if ! k8s_kubectl get nodes >/dev/null 2>"$ARTIFACT_DIR/k8s-nodes.err"; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
+		note_block "kubectl cannot list nodes from this host${why:+: $why}"
+		info "run ./va-check.sh prepare --node ${TARGET_NODE} on a master"
+		return 0
+	fi
+	k8s_resolve_node "$TARGET_NODE" || return 0
+	if k8s_control_plane "$K8S_NODE"; then
+		other="$(k8s_other_cordoned_masters "$K8S_NODE")"
+		rc=$?
+		if [[ "$rc" -eq 0 ]]; then
+			note_block "control-plane $other is already cordoned. Only one master is patched at a time. $K8S_NODE was not drained."
+			return 0
+		fi
+		if [[ "$rc" -eq 2 ]]; then
+			note_block "could not list control-plane nodes. $K8S_NODE was not drained."
+			return 0
+		fi
+		k8s_prepare_master_etcd "$K8S_NODE" || return 0
+	fi
+	k8s_cordon_drain "$K8S_NODE"
+}
+
+k8s_resume() {
+	local ready why
+	if [[ -z "${TARGET_NODE:-}" ]]; then
+		if unit_loaded etcd.service; then
+			note_pass "no node was named. Nothing was uncordoned."
+			info "from this master: ./va-check.sh resume --node <node>"
+		else
+			note_pass "this worker was not uncordoned from here"
+			info "from a master: ./va-check.sh resume --node $(hostname -s)"
+		fi
+		return 0
+	fi
+	if ! k8s_kubectl get nodes >/dev/null 2>"$ARTIFACT_DIR/k8s-nodes.err"; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
+		note_block "kubectl cannot list nodes from this host${why:+: $why}"
+		return 0
+	fi
+	k8s_resolve_node "$TARGET_NODE" || return 0
+	ready="$(k8s_ready "$K8S_NODE")"
+	if [[ "$ready" != "True" ]]; then
+		note_block "$K8S_NODE Ready is ${ready:-empty}. uncordon was not run."
+		return 0
+	fi
+	if [[ "$(k8s_unschedulable "$K8S_NODE")" != "true" ]]; then
+		note_pass "$K8S_NODE is Ready and already schedulable"
+		return 0
+	fi
+	if ! k8s_kubectl uncordon "$K8S_NODE" >"$ARTIFACT_DIR/k8s-uncordon.txt" 2>&1; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-uncordon.txt")"
+		note_block "kubectl uncordon failed${why:+: $why}"
+		return 0
+	fi
+	if [[ "$(k8s_unschedulable "$K8S_NODE")" == "true" ]]; then
+		note_block "$K8S_NODE is still unschedulable after uncordon"
+		return 0
+	fi
+	note_pass "$K8S_NODE is uncordoned"
+}

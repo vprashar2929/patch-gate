@@ -1,0 +1,5 @@
+# sudo redirects stay in the operator shell. The artifact must be owned by
+# the user who ran va-check.sh, and sudo tee is not an allowed binary.
+disable=SC2024
+external-sources=true
+source-path=SCRIPTDIR
