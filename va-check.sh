@@ -309,7 +309,7 @@ cmd_post() {
 }
 
 cmd_self_test() {
-	local tmp pre post
+	local tmp pre post blocks reviews
 	tmp="$(mktemp -d "${TMPDIR:-/tmp}/va-check-test.XXXXXX")"
 	ARTIFACT_DIR="$tmp"
 	: >"$ARTIFACT_DIR/results.tsv"
@@ -320,6 +320,15 @@ cmd_self_test() {
 	compare_line_sets "listeners" "$pre" "$post"
 	[[ "$CHECK_BLOCK" -eq 1 ]] || die "self-test expected one blocked listener"
 	[[ "$CHECK_REVIEW" -eq 1 ]] || die "self-test expected one review listener"
+	blocks="$CHECK_BLOCK"
+	reviews="$CHECK_REVIEW"
+	printf '%s\n' "LISTEN 0.0.0.0:22" "LISTEN 127.0.0.1:36061" "LISTEN [::]:41889" >"$pre"
+	printf '%s\n' "LISTEN 0.0.0.0:22" "LISTEN 127.0.0.1:33027" "LISTEN [::]:35267" >"$post"
+	host_service_listeners "$pre" "$tmp/pre-service.txt"
+	host_service_listeners "$post" "$tmp/post-service.txt"
+	compare_line_sets "service listeners" "$tmp/pre-service.txt" "$tmp/post-service.txt"
+	[[ "$CHECK_BLOCK" -eq "$blocks" ]] || die "self-test treated a dynamic listener as missing"
+	[[ "$CHECK_REVIEW" -eq "$reviews" ]] || die "self-test treated a dynamic listener as added"
 	rm -rf "$tmp"
 	echo "  ok    self-test"
 }

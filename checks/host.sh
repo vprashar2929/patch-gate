@@ -96,6 +96,21 @@ host_judge_common() {
 	note_pass "listeners saved ($(wc -l <"$ARTIFACT_DIR/listeners.txt" | tr -d ' ') sockets)"
 }
 
+# Ports from 30000 up are saved and not compared. The kernel ephemeral range
+# starts at 32768, and a process can bind a fresh port just below that when
+# it starts. The same host can come back with a different set. Service ports
+# used by the roles sit below 30000, and a missing one still blocks.
+host_service_listeners() {
+	local src="$1" dest="$2"
+	awk '
+		{
+			n = split($2, parts, ":")
+			port = parts[n] + 0
+			if (port < 30000) print
+		}
+	' "$src" | sort -u >"$dest"
+}
+
 host_pre() {
 	header "Host"
 	host_capture
@@ -132,7 +147,11 @@ host_post() {
 	else
 		note_pass "no failed units besides ds_agent.service"
 	fi
-	compare_line_sets "listeners" "$PRE_DIR/listeners.txt" "$ARTIFACT_DIR/listeners.txt"
+	host_service_listeners "$PRE_DIR/listeners.txt" "$ARTIFACT_DIR/listeners-service-pre.txt"
+	host_service_listeners "$ARTIFACT_DIR/listeners.txt" "$ARTIFACT_DIR/listeners-service.txt"
+	compare_line_sets "service listeners" \
+		"$ARTIFACT_DIR/listeners-service-pre.txt" \
+		"$ARTIFACT_DIR/listeners-service.txt"
 	if [[ "$(cat "$ARTIFACT_DIR/chronyd.txt")" == "active" ]]; then
 		note_pass "chronyd is active"
 	else
