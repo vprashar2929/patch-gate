@@ -179,6 +179,70 @@ kafka_judge_status() {
 	fi
 }
 
+# describe --replication rows: one leader, a numeric log end offset, and lag 0.
+# The screen shows each voter. The full table stays in the artifact.
+kafka_judge_replication() {
+	local src="$1" parsed ids leaders=0
+	parsed="$ARTIFACT_DIR/kafka-replication-offsets.txt"
+	awk '
+		$1 == "NodeId" {
+			for (i = 1; i <= NF; i++) col[$i] = i
+			next
+		}
+		$1 ~ /^[0-9]+$/ && col["LogEndOffset"] && col["Lag"] && col["Status"] {
+			state = $(col["Status"])
+			if (state != "Leader" && state != "Follower") next
+			print $1 "\t" $(col["LogEndOffset"]) "\t" $(col["Lag"]) "\t" state
+		}
+	' "$src" | sort -n >"$parsed"
+	if [[ ! -s "$parsed" ]]; then
+		note_block "kafka replication did not list a voter offset"
+		return 1
+	fi
+	while IFS="$(printf '\t')" read -r id offset lag state; do
+		[[ -n "$id" ]] || continue
+		if [[ "$state" == "Leader" ]]; then
+			leaders=$((leaders + 1))
+		fi
+		if [[ "$offset" =~ ^[0-9]+$ && "$lag" == "0" ]]; then
+			note_pass "kafka voter $id log end offset $offset lag 0 $state"
+		else
+			note_block "kafka voter $id log end offset ${offset:-missing} lag ${lag:-missing} $state"
+		fi
+	done <"$parsed"
+	if [[ "$leaders" -ne 1 ]]; then
+		note_block "kafka replication reports $leaders leaders"
+	fi
+	awk -F '\t' '{ print $1 }' "$parsed" | sort -n >"$ARTIFACT_DIR/kafka-replication-voters.txt"
+	if [[ -s "$ARTIFACT_DIR/kafka-configured-voters.txt" ]]; then
+		ids="$(comm -3 "$ARTIFACT_DIR/kafka-configured-voters.txt" "$ARTIFACT_DIR/kafka-replication-voters.txt" || true)"
+		if [[ -n "$ids" ]]; then
+			note_block "kafka replication voters do not match controller.quorum.voters"
+		fi
+	fi
+}
+
+# An offset may move forward during the patch. A lower offset means the
+# metadata log went backwards.
+kafka_compare_offsets() {
+	local pre="$PRE_DIR/kafka-replication-offsets.txt"
+	local post="$ARTIFACT_DIR/kafka-replication-offsets.txt"
+	local moved=""
+	[[ -s "$pre" && -s "$post" ]] || return 0
+	moved="$(awk -F '\t' '
+		NR == FNR {
+			pre[$1] = $2
+			next
+		}
+		($1 in pre) && ($2 + 0 < pre[$1] + 0) {
+			print "voter " $1 " from " pre[$1] " to " $2
+		}
+	' "$pre" "$post")"
+	if [[ -n "$moved" ]]; then
+		note_block "kafka log end offset moved backwards: $(printf '%s' "$moved" | tr '\n' ' ')"
+	fi
+}
+
 kafka_collect_quorum() {
 	local cfg rc
 	cfg="$(mktemp "$HOME/kafka-quorum.XXXXXX")"
@@ -202,6 +266,7 @@ kafka_collect_quorum() {
 	kafka_judge_status || true
 	if kafka_java "$cfg" describe --replication >"$ARTIFACT_DIR/kafka-quorum-replication.txt" 2>"$ARTIFACT_DIR/kafka-quorum-replication.err"; then
 		note_pass "kafka replication description succeeded"
+		kafka_judge_replication "$ARTIFACT_DIR/kafka-quorum-replication.txt" || true
 	else
 		note_block "kafka replication description failed"
 	fi
@@ -238,5 +303,6 @@ kafka_post() {
 		if [[ -f "$PRE_DIR/kafka-live-voters.txt" ]]; then
 			compare_line_sets "kafka voters" "$PRE_DIR/kafka-live-voters.txt" "$ARTIFACT_DIR/kafka-live-voters.txt"
 		fi
+		kafka_compare_offsets
 	fi
 }
