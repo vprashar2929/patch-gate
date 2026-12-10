@@ -38,12 +38,23 @@ rules.
 
 | Role | prepare | resume | backup |
 | --- | --- | --- | --- |
-| Kubernetes worker | From a master, cordon and drain `--node` | Uncordon when the node is Ready | |
+| Kubernetes worker | From a master, cordon and drain `--node`; save pod inventories for manual review | Uncordon when the node is Ready | |
 | Kubernetes master | Snapshot etcd, move leadership if this member leads, then the same drain | Uncordon when the node is Ready | The snapshot is part of prepare and is not restored |
 | Redis | `CLUSTER FAILOVER` to this node's replica when this node is a master | Leave the role where it is | |
 | HAProxy | Mask keepalived, then haproxy, when this host holds the VIP | Unmask haproxy, then keepalived | |
 | GitLab | | | Registry dump, config tar, application tar |
 | Kafka, Consul, Vault, MinIO, Elasticsearch, Kong, NFS, nginx, Nexus, monitor, runners | Health checks only | | |
+
+For Kubernetes `prepare --node`, exit 0 confirms that cordon and drain completed
+and the evidence was saved. Workload recovery, critical-service checks and HAProxy
+maintenance remain manual. Pod inventories are saved before and after drain in
+text and JSON, alongside the drain log and exit codes. Missing pod inventories
+produce a review (exit 1); lookup, drain, logging or etcd safeguard failures block
+(exit 2).
+
+Drain respects PodDisruptionBudgets and uses `--delete-emptydir-data`; review
+those volumes first. PDB changes and restoration remain manual. There is no
+automatic workload-recovery wait or persistent hold file.
 
 ## Checks
 

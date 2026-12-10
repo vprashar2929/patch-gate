@@ -46,7 +46,8 @@ Usage:
 Commands:
   pre             record host and role health, then print the artifact path
   prepare         move work off this host before the manual dnf and reboot
-                  Kubernetes: from a master, drain the named node. A master
+                  Kubernetes: from a master, cordon and drain the named node.
+                  Workload recovery is checked manually. A master
                   node is snapshotted first, and etcd leadership moves off it
                   Redis: fail over when this node is a cluster master
                   HAProxy: mask keepalived and haproxy when this host holds a VIP
@@ -60,6 +61,9 @@ Commands:
 The script does not run dnf and does not reboot.
 prepare does not fail a Redis replica back. A Kubernetes master is drained
 only after its etcd snapshot, and only while no other master is cordoned.
+Kubernetes prepare saves pod inventories before and after drain. Exit 0
+confirms the drain completed; review workloads and required infrastructure
+checks before dnf or reboot. Drain permits emptyDir deletion; review volumes first.
 sudo is NOEXEC on these servers. Role commands call one binary at a time.
 The GitLab backup command sudo's the omnibus gitlab-backup and gitlab-ctl
 programs. Those are the commands that write the three archives.
