@@ -328,16 +328,20 @@ k8s_log_line() {
 
 # One API node name. A short name matches that name or that name plus a domain.
 k8s_resolve_node() {
-	local want="$1" line count=0 found=""
+	local want="$1" line names why count=0 found=""
+	if ! names="$(k8s_kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>"$ARTIFACT_DIR/k8s-nodes.err")"; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
+		note_block "could not resolve node $want${why:+: $why}"
+		return 1
+	fi
 	while IFS= read -r line; do
 		[[ -n "$line" ]] || continue
 		if [[ "$line" == "$want" || "$line" == "$want".* ]]; then
 			count=$((count + 1))
 			found="$line"
 		fi
-	done < <(k8s_kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>"$ARTIFACT_DIR/k8s-nodes.err")
+	done <<<"$names"
 	if [[ "$count" -ne 1 ]]; then
-		local why
 		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
 		note_block "node $want matched $count API names${why:+: $why}"
 		return 1
@@ -347,10 +351,13 @@ k8s_resolve_node() {
 	info "API node $K8S_NODE"
 }
 
+# 0: control plane, 1: worker, 2: lookup failed.
 k8s_control_plane() {
 	local labels
 	# shellcheck disable=SC2016 # go-template keeps its own $k and $v
-	labels="$(k8s_kubectl get node "$1" -o go-template='{{range $k, $v := .metadata.labels}}{{$k}}{{"\n"}}{{end}}' 2>>"$ARTIFACT_DIR/k8s-nodes.err" || true)"
+	if ! labels="$(k8s_kubectl get node "$1" -o go-template='{{range $k, $v := .metadata.labels}}{{$k}}{{"\n"}}{{end}}' 2>>"$ARTIFACT_DIR/k8s-nodes.err")"; then
+		return 2
+	fi
 	printf '%s\n' "$labels" | grep -Fxq 'node-role.kubernetes.io/control-plane' && return 0
 	printf '%s\n' "$labels" | grep -Fxq 'node-role.kubernetes.io/master' && return 0
 	return 1
@@ -656,9 +663,24 @@ k8s_prepare_master_etcd() {
 	note_pass "etcd leader moved from $member to $now"
 }
 
+# Cluster-wide evidence lets the operator inspect displaced pods on other nodes.
+# Keep raw JSON too, including owners, conditions, volumes and deletion timestamps.
+k8s_capture_pods() {
+	local stage="$1"
+	k8s_kubectl get pods -A -o wide >"$ARTIFACT_DIR/k8s-pods-$stage.txt" \
+		2>"$ARTIFACT_DIR/k8s-pods-$stage.err" || return 1
+	k8s_kubectl get pods -A -o json >"$ARTIFACT_DIR/k8s-pods-$stage.json" \
+		2>>"$ARTIFACT_DIR/k8s-pods-$stage.err"
+}
+
 # Same cordon and drain for a worker and a master. DaemonSets and static pods stay.
 k8s_cordon_drain() {
-	local node="$1" rc why
+	local node="$1" why
+	local drain_status=()
+	if ! k8s_capture_pods before; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-pods-before.err")"
+		note_review "could not save pod inventory before drain${why:+: $why}. Continuing; review workloads manually."
+	fi
 	if ! k8s_kubectl cordon "$node" >"$ARTIFACT_DIR/k8s-cordon.txt" 2>&1; then
 		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-cordon.txt")"
 		note_block "kubectl cordon failed${why:+: $why}"
@@ -672,13 +694,28 @@ k8s_cordon_drain() {
 	info "draining $node. This can take up to 15 minutes."
 	k8s_kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=15m \
 		2>&1 | tee "$ARTIFACT_DIR/k8s-drain.log"
-	rc=${PIPESTATUS[0]}
-	if [[ "$rc" -ne 0 ]]; then
+	drain_status=("${PIPESTATUS[@]}")
+	if ! printf 'drain_exit_code=%s\nlog_exit_code=%s\n' "${drain_status[0]}" "${drain_status[1]}" \
+		>"$ARTIFACT_DIR/k8s-drain-exit.txt"; then
+		note_block "could not save drain exit codes. $node stays cordoned."
+	fi
+	# Capture partial drains too, so a failed attempt remains reviewable.
+	if ! k8s_capture_pods after; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-pods-after.err")"
+		note_review "could not save pod inventory after drain${why:+: $why}. Review workloads manually."
+	fi
+	if [[ "${drain_status[0]}" -ne 0 ]]; then
 		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-drain.log")"
-		note_block "kubectl drain failed (exit $rc)${why:+: $why}. $node stays cordoned."
+		note_block "kubectl drain failed (exit ${drain_status[0]})${why:+: $why}. $node stays cordoned."
 		return 0
 	fi
-	note_pass "$node is drained"
+	if [[ "${drain_status[1]}" -ne 0 ]]; then
+		note_block "kubectl drain completed, but saving its log failed. $node stays cordoned."
+		return 0
+	fi
+	note_pass "cordon and drain completed for $node"
+	info "workload recovery was not checked. Review workloads and required infrastructure checks before dnf or reboot."
+	info "pod inventories: $ARTIFACT_DIR/k8s-pods-{before,after}.{txt,json}"
 }
 
 # Drain runs on a master. A worker is cordoned and drained from there.
@@ -703,7 +740,14 @@ k8s_prepare() {
 		return 0
 	fi
 	k8s_resolve_node "$TARGET_NODE" || return 0
-	if k8s_control_plane "$K8S_NODE"; then
+	k8s_control_plane "$K8S_NODE"
+	rc=$?
+	if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then
+		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
+		note_block "could not determine whether $K8S_NODE is a control-plane node${why:+: $why}. It was not cordoned or drained."
+		return 0
+	fi
+	if [[ "$rc" -eq 0 ]]; then
 		other="$(k8s_other_cordoned_masters "$K8S_NODE")"
 		rc=$?
 		if [[ "$rc" -eq 0 ]]; then
