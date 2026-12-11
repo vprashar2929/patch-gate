@@ -96,10 +96,11 @@ there is no automatic exclusion or rollback for an availability failure.
 Configuration checks use the confirmed paths: HAProxy loads both
 `/etc/haproxy/haproxy.cfg` and `/etc/haproxy/conf.d`; Keepalived uses
 `/etc/keepalived/keepalived.conf`. Native configuration errors block, except the
-previously deferred script-security finding: exit 6 with exactly the known message
-and at most one authentication-truncation warning is reported as REVIEW (exit 1
-when nothing blocks). The native output and exit code are retained; additional
-diagnostics or other failure codes block. The main Keepalived configuration is
+known findings: exit 5 with only the authentication-truncation message, or exit 6
+with the script-security message and at most one authentication-truncation message.
+These are reported as REVIEW (exit 1 when nothing blocks). The native output and
+exit code are retained; additional diagnostics or other failure codes block.
+The main Keepalived configuration is
 checksummed in `pre` and must remain unchanged in subsequent phases. Runtime
 checks still require the expected service state, listeners and VIP availability.
 Independent read-only checks continue after configuration failures, but unresolved

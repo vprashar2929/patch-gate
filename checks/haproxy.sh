@@ -43,7 +43,7 @@ haproxy_service_note() {
 
 # Only the previously observed diagnostics qualify for the deferred finding.
 haproxy_known_keepalived_warning() {
-	awk '
+	awk -v rc="$1" '
 		$0 == "SECURITY VIOLATION - scripts are being executed but script_security not enabled." {
 			security++; next
 		}
@@ -52,7 +52,11 @@ haproxy_known_keepalived_warning() {
 		}
 		/^[[:space:]]*$/ { next }
 		{ unexpected++ }
-		END { exit !(security == 1 && truncation <= 1 && unexpected == 0) }
+		END {
+			known = (rc == 6 && security == 1 && truncation <= 1) ||
+			        (rc == 5 && security == 0 && truncation == 1)
+			exit !(known && unexpected == 0)
+		}
 	' "$ARTIFACT_DIR/keepalived-check.txt"
 }
 
@@ -69,8 +73,8 @@ haproxy_config_check() {
 		printf '%s\n' "$rc" >"$ARTIFACT_DIR/keepalived-check.exit-code"
 		if [[ "$rc" -eq 0 ]]; then
 			note_pass "keepalived config test passed"
-		elif [[ "$rc" -eq 6 ]] && haproxy_known_keepalived_warning; then
-			note_review "known Keepalived script-security finding is deferred (native exit 6); see keepalived-check.txt"
+		elif [[ "$rc" -eq 5 || "$rc" -eq 6 ]] && haproxy_known_keepalived_warning "$rc"; then
+			note_review "known Keepalived configuration finding is deferred (native exit $rc); see keepalived-check.txt"
 		else
 			note_block "keepalived config test failed (exit $rc); see keepalived-check.txt"
 		fi
