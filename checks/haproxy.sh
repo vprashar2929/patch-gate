@@ -41,7 +41,22 @@ haproxy_service_note() {
 	fi
 }
 
-# Validate configuration once before collecting health or changing services.
+# Only the previously observed diagnostics qualify for the deferred finding.
+haproxy_known_keepalived_warning() {
+	awk '
+		$0 == "SECURITY VIOLATION - scripts are being executed but script_security not enabled." {
+			security++; next
+		}
+		/^\(\/etc\/keepalived\/keepalived\.conf: Line [0-9]+\) Truncating auth_pass to 8 characters$/ {
+			truncation++; next
+		}
+		/^[[:space:]]*$/ { next }
+		{ unexpected++ }
+		END { exit !(security == 1 && truncation <= 1 && unexpected == 0) }
+	' "$ARTIFACT_DIR/keepalived-check.txt"
+}
+
+# Record findings once per phase. Callers gate service changes on new blocks.
 haproxy_config_check() {
 	local blocks="$CHECK_BLOCK" rc=0
 	if sudo /usr/sbin/haproxy -c -f /etc/haproxy/haproxy.cfg -f /etc/haproxy/conf.d >"$ARTIFACT_DIR/haproxy-check.txt" 2>&1; then
@@ -54,10 +69,19 @@ haproxy_config_check() {
 		printf '%s\n' "$rc" >"$ARTIFACT_DIR/keepalived-check.exit-code"
 		if [[ "$rc" -eq 0 ]]; then
 			note_pass "keepalived config test passed"
+		elif [[ "$rc" -eq 6 ]] && haproxy_known_keepalived_warning; then
+			note_review "known Keepalived script-security finding is deferred (native exit 6); see keepalived-check.txt"
 		else
 			note_block "keepalived config test failed (exit $rc); see keepalived-check.txt"
 		fi
+		if ! sudo /usr/bin/sha256sum /etc/keepalived/keepalived.conf >"$ARTIFACT_DIR/keepalived-config.sha256" 2>"$ARTIFACT_DIR/keepalived-checksum.err" ||
+			[[ ! -s "$ARTIFACT_DIR/keepalived-config.sha256" ]]; then
+			note_block "could not checksum Keepalived configuration; see keepalived-checksum.err"
+		elif [[ "$VA_PHASE" != pre ]] && ! cmp -s "$PRE_DIR/keepalived-config.sha256" "$ARTIFACT_DIR/keepalived-config.sha256"; then
+			note_block "Keepalived configuration changed or checksum missing from pre; see keepalived-config.sha256"
+		fi
 		if ! haproxy_vips | sort -u >"$ARTIFACT_DIR/haproxy-vips.txt" || [[ ! -s "$ARTIFACT_DIR/haproxy-vips.txt" ]]; then
+			: >"$ARTIFACT_DIR/haproxy-vips.txt"
 			note_block "could not read IPv4 VIPs from /etc/keepalived/keepalived.conf; expected multiline virtual_ipaddress entries"
 		elif [[ "$VA_PHASE" != pre ]] && ! cmp -s "$PRE_DIR/haproxy-vips.txt" "$ARTIFACT_DIR/haproxy-vips.txt"; then
 			note_block "VIP configuration changed or missing from pre; see haproxy-vips.txt"
@@ -113,6 +137,10 @@ haproxy_minio_health() {
 haproxy_health() {
 	local vip port ports_file blocks listeners="$ARTIFACT_DIR/haproxy-listeners.txt"
 	haproxy_present keepalived.service || return 0
+	if [[ ! -s "$ARTIFACT_DIR/haproxy-vips.txt" ]]; then
+		info "VIP and MinIO probes skipped: no validated IPv4 VIPs"
+		return 0
+	fi
 	if [[ "$VA_PHASE" != pre ]]; then listeners="$PRE_DIR/haproxy-listeners.txt"; fi
 	while IFS= read -r vip; do
 		ports_file="$ARTIFACT_DIR/haproxy-vip-$vip-ports.txt"
@@ -223,7 +251,7 @@ haproxy_unit_state() {
 haproxy_prepare() {
 	local vip ip still held=() wait_n blocks="$CHECK_BLOCK"
 	haproxy_baseline_check || return 0
-	haproxy_config_check || return 0
+	haproxy_config_check || true
 	haproxy_collect
 	[[ "$CHECK_BLOCK" -eq "$blocks" ]] || return 0
 	if ! haproxy_present keepalived.service; then
@@ -314,19 +342,22 @@ haproxy_start_unmasked() {
 # Validate before rejoining, then verify recovery even on an idempotent resume.
 haproxy_resume() {
 	haproxy_baseline_check || return 0
-	haproxy_config_check || return 0
+	if ! haproxy_config_check; then
+		haproxy_collect
+		return 0
+	fi
 	haproxy_start_unmasked haproxy.service || return 0
 	haproxy_start_unmasked keepalived.service || return 0
 	haproxy_collect
 }
 
 haproxy_pre() {
-	haproxy_config_check || return 0
+	haproxy_config_check || true
 	haproxy_collect
 }
 
 haproxy_post() {
 	haproxy_baseline_check || return 0
-	haproxy_config_check || return 0
+	haproxy_config_check || true
 	haproxy_collect
 }

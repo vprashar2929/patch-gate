@@ -95,11 +95,19 @@ there is no automatic exclusion or rollback for an availability failure.
 
 Configuration checks use the confirmed paths: HAProxy loads both
 `/etc/haproxy/haproxy.cfg` and `/etc/haproxy/conf.d`; Keepalived uses
-`/etc/keepalived/keepalived.conf`. Native configuration errors block, including an
-existing Keepalived script-security error. VIP discovery supports IPv4 entries in
-multiline `virtual_ipaddress` blocks in that file; it does not resolve includes or
-custom configuration paths. Configuration is validated once per phase, before
-health checks or service changes.
+`/etc/keepalived/keepalived.conf`. Native configuration errors block, except the
+previously deferred script-security finding: exit 6 with exactly the known message
+and at most one authentication-truncation warning is reported as REVIEW (exit 1
+when nothing blocks). The native output and exit code are retained; additional
+diagnostics or other failure codes block. The main Keepalived configuration is
+checksummed in `pre` and must remain unchanged in subsequent phases. Runtime
+checks still require the expected service state, listeners and VIP availability.
+Independent read-only checks continue after configuration failures, but unresolved
+blocks prevent `prepare` or `resume` from changing services. VIP discovery supports
+IPv4 entries in multiline `virtual_ipaddress` blocks in that file; it does not
+resolve includes or custom configuration paths. Configuration is validated once per phase, before
+health checks or service changes. This records the existing exception and does not
+remediate script security. Review the pre result before running prepare.
 
 VIP TCP probes run from this host, with three attempts of at most five seconds
 each and one second between attempts, stopping on the first failed port per VIP.
