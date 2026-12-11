@@ -149,6 +149,9 @@ host_post() {
 	fi
 	host_service_listeners "$PRE_DIR/listeners.txt" "$ARTIFACT_DIR/listeners-service-pre.txt"
 	host_service_listeners "$ARTIFACT_DIR/listeners.txt" "$ARTIFACT_DIR/listeners-service.txt"
+	if declare -F haproxy_defer_masked_listeners >/dev/null && want_role haproxy; then
+		haproxy_defer_masked_listeners "$ARTIFACT_DIR/listeners-service-pre.txt" "$ARTIFACT_DIR/listeners-service.txt"
+	fi
 	compare_line_sets "service listeners" \
 		"$ARTIFACT_DIR/listeners-service-pre.txt" \
 		"$ARTIFACT_DIR/listeners-service.txt"

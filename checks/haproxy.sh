@@ -21,12 +21,13 @@ haproxy_matches() {
 	haproxy_present haproxy.service
 }
 
-# Pre blocks on a mask. Post accepts it: the mask is what keeps the VIP away
-# until resume.
+# Pre blocks on a mask. Post and repeated prepare accept an inactive masked
+# service: the mask keeps the VIP away until resume.
 haproxy_service_note() {
 	local unit="$1"
 	if [[ "$(haproxy_unit_state "$unit" UnitFileState)" == "masked" ]]; then
-		if [[ "${VA_PHASE:-}" == "post" ]]; then
+		if [[ "${VA_PHASE:-}" == "post" || "${VA_PHASE:-}" == "prepare" ]] &&
+			[[ "$(haproxy_unit_state "$unit" ActiveState)" == "inactive" ]]; then
 			note_pass "$unit is masked until resume"
 		else
 			note_block "$unit is masked"
@@ -40,22 +41,156 @@ haproxy_service_note() {
 	fi
 }
 
-haproxy_collect() {
-	local cfg="/etc/haproxy/haproxy.cfg"
-	haproxy_service_note haproxy.service
-	if [[ -f "$cfg" ]]; then
-		if sudo haproxy -c -f "$cfg" >"$ARTIFACT_DIR/haproxy-check.txt" 2>&1; then
-			note_pass "haproxy config test passed"
-		else
-			note_block "haproxy config test failed"
-		fi
+# Validate configuration once before collecting health or changing services.
+haproxy_config_check() {
+	local blocks="$CHECK_BLOCK" rc=0
+	if sudo /usr/sbin/haproxy -c -f /etc/haproxy/haproxy.cfg -f /etc/haproxy/conf.d >"$ARTIFACT_DIR/haproxy-check.txt" 2>&1; then
+		note_pass "haproxy config test passed"
 	else
-		note_block "haproxy config $cfg is missing"
+		note_block "haproxy config test failed; see haproxy-check.txt"
 	fi
 	if haproxy_present keepalived.service; then
-		haproxy_service_note keepalived.service
+		sudo /usr/sbin/keepalived -t -f /etc/keepalived/keepalived.conf >"$ARTIFACT_DIR/keepalived-check.txt" 2>&1 || rc=$?
+		printf '%s\n' "$rc" >"$ARTIFACT_DIR/keepalived-check.exit-code"
+		if [[ "$rc" -eq 0 ]]; then
+			note_pass "keepalived config test passed"
+		else
+			note_block "keepalived config test failed (exit $rc); see keepalived-check.txt"
+		fi
+		if ! haproxy_vips | sort -u >"$ARTIFACT_DIR/haproxy-vips.txt" || [[ ! -s "$ARTIFACT_DIR/haproxy-vips.txt" ]]; then
+			note_block "could not read IPv4 VIPs from /etc/keepalived/keepalived.conf; expected multiline virtual_ipaddress entries"
+		elif [[ "$VA_PHASE" != pre ]] && ! cmp -s "$PRE_DIR/haproxy-vips.txt" "$ARTIFACT_DIR/haproxy-vips.txt"; then
+			note_block "VIP configuration changed or missing from pre; see haproxy-vips.txt"
+		fi
 	fi
-	ip -br -4 address >"$ARTIFACT_DIR/haproxy-addresses.txt" 2>&1 || true
+	[[ "$CHECK_BLOCK" -eq "$blocks" ]]
+}
+
+# Only IPv4 wildcard or matching VIP bindings are expected through that VIP.
+# Other HAProxy bindings are still included in the full local recovery check.
+haproxy_vip_ports() {
+	local vip="$1" listeners="$2"
+	awk -v vip="$vip" '
+		$1 == "LISTEN" {
+			n = split($2, a, ":")
+			port = a[n]
+			address = substr($2, 1, length($2) - length(port) - 1)
+			if ((address == "0.0.0.0" || address == "*" || address == vip) &&
+			    port ~ /^[0-9]+$/ && port > 0 && port <= 65535) print port
+		}
+	' "$listeners" | sort -nu
+}
+
+# Three attempts allow a short VRRP transition without an unbounded wait.
+haproxy_vip_tcp() {
+	local vip="$1" port="$2" attempt
+	for ((attempt = 1; attempt <= 3; attempt++)); do
+		# shellcheck disable=SC2016 # positional arguments are expanded by the child
+		if timeout 5 bash -c 'exec 3<>/dev/tcp/$1/$2' bash "$vip" "$port"; then
+			return 0
+		fi
+		[[ "$attempt" -eq 3 ]] || sleep 1
+	done
+	return 1
+}
+
+# This client's confirmed MinIO API is HTTPS on port 9000.
+haproxy_minio_health() {
+	local url="https://$1:9000" path code
+	for path in live cluster cluster/read; do
+		printf 'Checking %s/minio/health/%s\n' "$url" "$path" >>"$ARTIFACT_DIR/haproxy-minio.txt"
+		code="$(curl -q -k --noproxy '*' -sS --connect-timeout 5 --max-time 15 -o /dev/null -w '%{http_code}' \
+			"$url/minio/health/$path" 2>>"$ARTIFACT_DIR/haproxy-minio.txt")" || code="request failed (${code:-000})"
+		printf '%s %s %s\n' "$url" "$path" "$code" >>"$ARTIFACT_DIR/haproxy-minio.txt"
+		if [[ "$code" == 200 ]]; then
+			note_pass "MinIO $url $path returned 200"
+		else
+			note_block "MinIO $url $path returned $code; see haproxy-minio.txt"
+		fi
+	done
+}
+
+haproxy_health() {
+	local vip port ports_file blocks listeners="$ARTIFACT_DIR/haproxy-listeners.txt"
+	haproxy_present keepalived.service || return 0
+	if [[ "$VA_PHASE" != pre ]]; then listeners="$PRE_DIR/haproxy-listeners.txt"; fi
+	while IFS= read -r vip; do
+		ports_file="$ARTIFACT_DIR/haproxy-vip-$vip-ports.txt"
+		if ! haproxy_vip_ports "$vip" "$listeners" >"$ports_file" || [[ ! -s "$ports_file" ]]; then
+			note_block "no captured HAProxy IPv4 wildcard or VIP listeners for $vip"
+			continue
+		fi
+		if haproxy_holds_ip "$vip"; then
+			if [[ "$(haproxy_unit_state keepalived.service UnitFileState)" == masked ||
+			"$(haproxy_unit_state haproxy.service UnitFileState)" == masked ]]; then
+				note_block "VIP $vip is still local while an HA service is masked"
+			else
+				info "VIP $vip is local"
+			fi
+		else
+			info "VIP $vip is not local; its owner is not checked remotely"
+		fi
+		blocks="$CHECK_BLOCK"
+		while IFS= read -r port; do
+			printf 'Checking %s:%s\n' "$vip" "$port" >>"$ARTIFACT_DIR/haproxy-vip-tcp.txt"
+			if ! haproxy_vip_tcp "$vip" "$port" >>"$ARTIFACT_DIR/haproxy-vip-tcp.txt" 2>&1; then
+				note_block "VIP $vip:$port does not accept TCP connections; see haproxy-vip-tcp.txt"
+				break
+			fi
+		done <"$ports_file"
+		if [[ "$CHECK_BLOCK" -eq "$blocks" ]]; then
+			note_pass "VIP $vip: all captured TCP ports are reachable from this host"
+		fi
+		if grep -Fxq 9000 "$ports_file"; then
+			haproxy_minio_health "$vip"
+		else
+			info "MinIO probes skipped for $vip: no captured VIP listener on port 9000"
+		fi
+	done <"$ARTIFACT_DIR/haproxy-vips.txt"
+}
+
+# All maintenance phases take the original pre directory; never guess a baseline.
+haproxy_baseline_check() {
+	if [[ -z "$PRE_DIR" || ! -s "$PRE_DIR/haproxy-listeners.txt" ]] ||
+		[[ "$(cat "$PRE_DIR/phase" 2>/dev/null)" != pre ]] ||
+		! grep -Fxq "hostname $(hostname -s)" "$PRE_DIR/identity.txt" 2>/dev/null; then
+		note_block "a pre-check directory from this host with HAProxy listeners is required; pass it to prepare, post and resume"
+		return 1
+	fi
+}
+
+haproxy_collect() {
+	haproxy_service_note haproxy.service
+	if haproxy_present keepalived.service; then haproxy_service_note keepalived.service; fi
+	if ! sudo ss -H -lntp | awk '/"haproxy"/ {print $1,$4}' | sort -u >"$ARTIFACT_DIR/haproxy-listeners.txt"; then
+		note_block "could not read local HAProxy listeners"
+	elif [[ "$(haproxy_unit_state haproxy.service UnitFileState)" != masked &&
+	! -s "$ARTIFACT_DIR/haproxy-listeners.txt" ]]; then
+		note_block "no local HAProxy listeners found"
+	fi
+	if [[ "$VA_PHASE" != pre ]]; then
+		if [[ "$(haproxy_unit_state haproxy.service UnitFileState)" == masked ]]; then
+			info "local HAProxy listener recovery is pending resume"
+		else
+			compare_line_sets "HAProxy listeners" "$PRE_DIR/haproxy-listeners.txt" "$ARTIFACT_DIR/haproxy-listeners.txt"
+		fi
+	fi
+	haproxy_health
+}
+
+# host_post calls this only to exempt the exact HAProxy sockets captured in pre.
+# Other missing listeners still block; resume compares the full HAProxy baseline.
+haproxy_defer_masked_listeners() {
+	local file
+	[[ "$(haproxy_unit_state haproxy.service UnitFileState)" == masked &&
+	"$(haproxy_unit_state haproxy.service ActiveState)" == inactive &&
+	"$(haproxy_unit_state keepalived.service UnitFileState)" == masked &&
+	"$(haproxy_unit_state keepalived.service ActiveState)" == inactive ]] || return 0
+	haproxy_baseline_check || return 0
+	for file in "$@"; do
+		comm -23 "$file" "$PRE_DIR/haproxy-listeners.txt" >"$file.filtered" && mv "$file.filtered" "$file"
+	done
+	info "HAProxy listener recovery is deferred until resume; other host listeners are still checked"
 }
 
 # Keepalived virtual addresses. A trailing prefix length is removed.
@@ -64,9 +199,13 @@ haproxy_vips() {
 		$1 == "virtual_ipaddress" { grab = 1; next }
 		grab && $1 == "}" { grab = 0; next }
 		grab {
+			if ($1 == "" || $1 ~ /^[#!]/) next
 			ip = $1
 			sub(/\/.*/, "", ip)
-			if (ip ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) print ip
+			if (split(ip, octets, /[.]/) != 4) exit 1
+			for (i = 1; i <= 4; i++)
+				if (octets[i] !~ /^[0-9]+$/ || octets[i] > 255) exit 1
+			print ip
 		}
 	' /etc/keepalived/keepalived.conf
 }
@@ -82,22 +221,13 @@ haproxy_unit_state() {
 # Mask keepalived first so the peer keeps the VIP, then mask haproxy.
 # The mask survives reboot.
 haproxy_prepare() {
-	local conf="/etc/keepalived/keepalived.conf"
-	local vip ip still held=() wait_n
+	local vip ip still held=() wait_n blocks="$CHECK_BLOCK"
+	haproxy_baseline_check || return 0
+	haproxy_config_check || return 0
+	haproxy_collect
+	[[ "$CHECK_BLOCK" -eq "$blocks" ]] || return 0
 	if ! haproxy_present keepalived.service; then
 		note_pass "keepalived is not installed. No VIP was moved."
-		return 0
-	fi
-	if ! sudo /usr/bin/test -r "$conf"; then
-		note_block "keepalived config is missing at $conf"
-		return 0
-	fi
-	if ! haproxy_vips >"$ARTIFACT_DIR/haproxy-vips.txt"; then
-		note_block "could not read virtual addresses from $conf"
-		return 0
-	fi
-	if [[ ! -s "$ARTIFACT_DIR/haproxy-vips.txt" ]]; then
-		note_pass "keepalived has no virtual_ipaddress. No VIP was moved."
 		return 0
 	fi
 	while IFS= read -r vip; do
@@ -107,12 +237,7 @@ haproxy_prepare() {
 		fi
 	done <"$ARTIFACT_DIR/haproxy-vips.txt"
 	if [[ ${#held[@]} -eq 0 ]]; then
-		if [[ "$(haproxy_unit_state keepalived.service UnitFileState)" == "masked" ||
-		"$(haproxy_unit_state haproxy.service UnitFileState)" == "masked" ]]; then
-			note_pass "this host does not hold a keepalived VIP. Masked HA services were left masked."
-		else
-			note_pass "this host does not hold a keepalived VIP. HA services were left running."
-		fi
+		note_pass "this host holds no configured VIP; HA service state was left unchanged"
 		return 0
 	fi
 	info "this host holds ${held[*]}"
@@ -154,6 +279,7 @@ haproxy_prepare() {
 		return 0
 	fi
 	note_pass "keepalived and haproxy are masked"
+	haproxy_collect
 }
 
 haproxy_start_unmasked() {
@@ -185,61 +311,22 @@ haproxy_start_unmasked() {
 	note_pass "$unit is active"
 }
 
-# Addresses from keepalived that are on an interface right now.
-haproxy_owned_vips() {
-	local vip owned=""
-	[[ -s "$ARTIFACT_DIR/haproxy-vips.txt" ]] || return 0
-	while IFS= read -r vip; do
-		[[ -n "$vip" ]] || continue
-		if haproxy_holds_ip "$vip"; then
-			owned="${owned} ${vip}"
-		fi
-	done <"$ARTIFACT_DIR/haproxy-vips.txt"
-	printf '%s' "${owned# }"
-}
-
-# HAProxy returns first, then keepalived. Keepalived adds the VIP after the
-# process is already active, so wait before deciding. A VIP that comes back
-# here is a review.
+# Validate before rejoining, then verify recovery even on an idempotent resume.
 haproxy_resume() {
-	local owned="" wait_n
-	if [[ "$(haproxy_unit_state haproxy.service UnitFileState)" != "masked" &&
-	"$(haproxy_unit_state keepalived.service UnitFileState)" != "masked" ]]; then
-		note_pass "haproxy and keepalived are not masked. Nothing was resumed."
-		return 0
-	fi
+	haproxy_baseline_check || return 0
+	haproxy_config_check || return 0
 	haproxy_start_unmasked haproxy.service || return 0
 	haproxy_start_unmasked keepalived.service || return 0
-	if sudo /usr/bin/test -r /etc/keepalived/keepalived.conf; then
-		haproxy_vips >"$ARTIFACT_DIR/haproxy-vips.txt" || true
-		if [[ -s "$ARTIFACT_DIR/haproxy-vips.txt" ]]; then
-			info "waiting up to 20s for keepalived to install its virtual address"
-			wait_n=0
-			while [[ "$wait_n" -lt 10 ]]; do
-				owned="$(haproxy_owned_vips)"
-				[[ -n "$owned" ]] && break
-				wait_n=$((wait_n + 1))
-				[[ "$wait_n" -lt 10 ]] && sleep 2
-			done
-		fi
-	fi
-	ip -4 -o addr show >"$ARTIFACT_DIR/haproxy-addresses.txt" 2>&1 || true
-	if [[ -n "$owned" ]]; then
-		note_review "VIP ${owned} is on this host after keepalived started"
-	else
-		note_pass "no configured VIP is on this host"
-	fi
+	haproxy_collect
 }
 
-haproxy_pre() { haproxy_collect; }
+haproxy_pre() {
+	haproxy_config_check || return 0
+	haproxy_collect
+}
 
 haproxy_post() {
+	haproxy_baseline_check || return 0
+	haproxy_config_check || return 0
 	haproxy_collect
-	if [[ -f "$PRE_DIR/haproxy-addresses.txt" ]]; then
-		if cmp -s "$PRE_DIR/haproxy-addresses.txt" "$ARTIFACT_DIR/haproxy-addresses.txt"; then
-			note_pass "addresses unchanged"
-		else
-			note_review "addresses changed. Confirm the VIP is still owned by one load balancer."
-		fi
-	fi
 }
