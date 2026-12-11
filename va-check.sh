@@ -12,6 +12,7 @@
 #   # dnf upgrade and reboot stay manual
 #   ./va-check.sh post ~/patch-gate/<directory printed by pre>
 #   ./va-check.sh resume
+# HAProxy prepare and resume also take the directory printed by pre.
 
 set -u -o pipefail
 
@@ -37,10 +38,10 @@ cmd_help() {
 	cat <<EOF
 Usage:
   $scr pre [--role NAME]
-  $scr prepare [--role NAME] [--node NODE]
+  $scr prepare [pre-artifact-directory] [--role NAME] [--node NODE]
   $scr backup [--role NAME]
   $scr post <pre-artifact-directory> [--role NAME]
-  $scr resume [--role NAME] [--node NODE]
+  $scr resume [pre-artifact-directory] [--role NAME] [--node NODE]
   $scr --help
 
 Commands:
@@ -59,6 +60,10 @@ Commands:
                   Redis is left on the role it has after reboot
 
 The script does not run dnf and does not reboot.
+HAProxy prepare and resume require the pre artifact directory.
+VIP ports come from the captured HAProxy listeners. For this client's MinIO HA
+setup, a captured VIP listener on port 9000 is checked as HTTPS MinIO with curl -k.
+VIP checks run from this host; peer services and unique ownership are not verified.
 prepare does not fail a Redis replica back. A Kubernetes master is drained
 only after its etcd snapshot, and only while no other master is cordoned.
 Kubernetes prepare saves pod inventories before and after drain. Exit 0
@@ -82,6 +87,8 @@ Examples:
   $scr prepare --node master-1.example
   $scr backup
   $scr post ~/patch-gate/kafka1-20261206T180000Z
+  $scr prepare ~/patch-gate/minioha1-20261206T180000Z --role haproxy
+  $scr resume ~/patch-gate/minioha1-20261206T180000Z --role haproxy
   $scr resume --node worker-1.example
 
 Copy onto a Kafka server:
@@ -221,6 +228,10 @@ begin_pre() {
 
 begin_stamp() {
 	local phase="$1" host stamp
+	if [[ -n "${2:-}" ]]; then
+		[[ -d "$2" ]] || die "pre artifact directory not found: $2"
+		PRE_DIR="$(cd "$2" && pwd)"
+	fi
 	host="$(hostname -s)"
 	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 	ARTIFACT_DIR="$VA_ROOT/${host}-${phase}-${stamp}"
@@ -228,6 +239,9 @@ begin_stamp() {
 	printf '%s\n' "$phase" >"$ARTIFACT_DIR/phase"
 	date -u +%Y-%m-%dT%H:%M:%SZ >"$ARTIFACT_DIR/started-at"
 	: >"$ARTIFACT_DIR/results.tsv"
+	if [[ -n "$PRE_DIR" ]]; then
+		printf '%s\n' "$PRE_DIR" >"$ARTIFACT_DIR/pre-artifact"
+	fi
 	if [[ -n "$TARGET_NODE" ]]; then
 		printf '%s\n' "$TARGET_NODE" >"$ARTIFACT_DIR/target-node.txt"
 	fi
@@ -284,7 +298,7 @@ cmd_backup() {
 
 cmd_prepare() {
 	VA_PHASE="prepare"
-	begin_stamp prepare
+	begin_stamp prepare "${1:-}"
 	print_banner
 	load_roles
 	run_role_action prepare pass
@@ -293,7 +307,7 @@ cmd_prepare() {
 
 cmd_resume() {
 	VA_PHASE="resume"
-	begin_stamp resume
+	begin_stamp resume "${1:-}"
 	print_banner
 	load_roles
 	run_role_action resume pass
@@ -352,10 +366,10 @@ main() {
 	umask 077
 	case "$cmd" in
 	pre) cmd_pre ;;
-	prepare) cmd_prepare ;;
+	prepare) cmd_prepare "${REMAINING[0]:-}" ;;
 	backup) cmd_backup ;;
 	post) cmd_post "${REMAINING[0]:-}" ;;
-	resume) cmd_resume ;;
+	resume) cmd_resume "${REMAINING[0]:-}" ;;
 	self-test) cmd_self_test ;;
 	-h | --help) cmd_help ;;
 	*)

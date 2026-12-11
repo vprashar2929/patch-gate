@@ -23,7 +23,8 @@ Exit 0 is a pass. Exit 1 needs review. Exit 2 is a block. Exit 2 from
 
 `pre` stays read-only. `prepare` and `resume` are the graceful steps.
 `backup` writes recovery copies. `post` compares the host with the `pre`
-artifact.
+artifact. For HAProxy, both `prepare` and `resume` take that pre artifact
+directory; see the HAProxy sequence below.
 
 ## What to copy
 
@@ -41,7 +42,7 @@ rules.
 | Kubernetes worker | From a master, cordon and drain `--node`; save pod inventories for manual review | Uncordon when the node is Ready | |
 | Kubernetes master | Snapshot etcd, move leadership if this member leads, then the same drain | Uncordon when the node is Ready | The snapshot is part of prepare and is not restored |
 | Redis | `CLUSTER FAILOVER` to this node's replica when this node is a master | Leave the role where it is | |
-| HAProxy | Mask keepalived, then haproxy, when this host holds the VIP | Unmask haproxy, then keepalived | |
+| HAProxy | Check VIP availability, mask keepalived then haproxy when this host owns the VIP, and recheck availability | Validate configuration, unmask haproxy then keepalived, and compare listeners with the pre artifact | |
 | GitLab | | | Registry dump, config tar, application tar |
 | Kafka, Consul, Vault, MinIO, Elasticsearch, Kong, NFS, nginx, Nexus, monitor, runners | Health checks only | | |
 
@@ -55,6 +56,68 @@ produce a review (exit 1); lookup, drain, logging or etcd safeguard failures blo
 Drain respects PodDisruptionBudgets and uses `--delete-emptydir-data`; review
 those volumes first. PDB changes and restoration remain manual. There is no
 automatic workload-recovery wait or persistent hold file.
+
+## HAProxy and Keepalived checks
+
+No port or URL environment settings are needed. `pre` reads IPv4 VIPs from
+Keepalived and captures the actual HAProxy listeners. For each VIP, TCP ports
+come from HAProxy's IPv4 wildcard or matching VIP bindings. Loopback and other
+address-specific bindings are retained for local recovery checks.
+
+```sh
+./va-check.sh pre
+# Replace this with the directory printed by pre.
+pre_artifact='/path/printed/by/pre'
+./va-check.sh prepare "$pre_artifact" --role haproxy
+# Run dnf and reboot manually, then restore pre_artifact to the same path.
+./va-check.sh post "$pre_artifact"
+./va-check.sh resume "$pre_artifact" --role haproxy
+```
+
+`prepare`, `post` and `resume` use that original pre directory. They do not
+rediscover expected ports from a stopped HAProxy process. A missing baseline or
+changed VIP list blocks. During a masked `post`, only the captured HAProxy sockets
+are deferred from the host comparison; unrelated missing listeners still block.
+`resume` validates configuration before starting services and checks every original
+HAProxy listener has returned, including ports above 30000. A masked `post` pass
+is an intermediate result; recovery is pending `resume`.
+
+For this client's confirmed MinIO HA setup, a captured VIP listener on port 9000
+produces `https://<VIP>:9000`. The script checks `live`, `cluster` and `cluster/read`
+with `curl -k`, requiring HTTP 200 and successful requests within 15 seconds each.
+Certificate verification is skipped. This uses the confirmed HTTPS/9000 convention;
+it is not automatic protocol or application identification. If port 9000 is absent
+from the captured VIP ports, MinIO probes are explicitly reported as skipped.
+
+The known FELog1 `30080` gap is included when captured on MinIOHA1. If that port
+fails through the VIP after handover, prepare blocks and maintenance must stop;
+there is no automatic exclusion or rollback for an availability failure.
+
+Configuration checks use the confirmed paths: HAProxy loads both
+`/etc/haproxy/haproxy.cfg` and `/etc/haproxy/conf.d`; Keepalived uses
+`/etc/keepalived/keepalived.conf`. Native configuration errors block, except the
+known findings: exit 5 with only the authentication-truncation message, or exit 6
+with the script-security message and at most one authentication-truncation message.
+These are reported as REVIEW (exit 1 when nothing blocks). The native output and
+exit code are retained; additional diagnostics or other failure codes block.
+The main Keepalived configuration is
+checksummed in `pre` and must remain unchanged in subsequent phases. Runtime
+checks still require the expected service state, listeners and VIP availability.
+Independent read-only checks continue after configuration failures, but unresolved
+blocks prevent `prepare` or `resume` from changing services. VIP discovery supports
+IPv4 entries in multiline `virtual_ipaddress` blocks in that file; it does not
+resolve includes or custom configuration paths. Configuration is validated once per phase, before
+health checks or service changes. This records the existing exception and does not
+remediate script security. Review the pre result before running prepare.
+
+VIP TCP probes run from this host, with three attempts of at most five seconds
+each and one second between attempts, stopping on the first failed port per VIP.
+TCP results use one combined log, and MinIO results and errors use another.
+The probes establish connection acceptance from
+this host, not client-network reachability, peer service state or unique VIP
+ownership. Either host may own the VIP after recovery. No peer SSH is required.
+Run a fresh `pre` with this version before maintenance. HA configuration/boot
+backups remain a separate step.
 
 ## Checks
 

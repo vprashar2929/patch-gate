@@ -30,3 +30,8 @@ also needs `nfs.sh`.
 `prepare`, `resume`, and `backup` run only in the files that define them.
 The other files are health checks. See the root
 [README](../README.md) for which roles move work.
+
+HAProxy/Keepalived derives VIP ports from captured HAProxy listeners and uses
+HTTPS/9000 for this client's MinIO health checks. Its `prepare` and `resume`
+commands take the pre artifact directory. See the root
+[README](../README.md#haproxy-and-keepalived-checks) for phase behavior.
