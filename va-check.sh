@@ -216,6 +216,16 @@ run_role_action() {
 			note_block "$base was requested but is not present on this host"
 		fi
 	done
+	# Automatic maintenance must account for missing units and missing role files.
+	if [[ -n "$PRE_DIR" && -z "$ONLY_ROLES" ]]; then
+		for base in haproxy k8s redis; do
+			[[ " ${roles[*]} " == *" $base "* ]] && continue
+			if [[ "$base" == haproxy && -f "$PRE_DIR/haproxy-listeners.txt" ]] ||
+				{ [[ -f "$PRE_DIR/roles.txt" ]] && grep -Fxq "$base" "$PRE_DIR/roles.txt"; }; then
+				note_block "$base was checked during pre but is missing from $action"
+			fi
+		done
+	fi
 	[[ "$CHECK_BLOCK" -eq 0 ]] || return 0
 	for base in "${roles[@]}"; do
 		header "Role $base $action"
@@ -249,6 +259,11 @@ begin_stamp() {
 		done
 		[[ -s "$PRE_DIR/boot_id" && -s "$PRE_DIR/kernel.txt" ]] || die "empty boot id or kernel version in pre artifact: $PRE_DIR"
 		grep -Fxq host "$PRE_DIR/roles.txt" || die "incomplete roles.txt in pre artifact: $PRE_DIR"
+		if [[ "$phase" == prepare ]]; then
+			[[ -f "$PRE_DIR/results.tsv" && -s "$PRE_DIR/results.tsv" ]] || die "missing or empty results.tsv in pre artifact: $PRE_DIR"
+			awk -F '\t' '$1 != "PASS" && $1 != "REVIEW" { exit 1 }' "$PRE_DIR/results.tsv" ||
+				die "pre results contain a BLOCK or are invalid. Resolve the issue and run pre again."
+		fi
 	fi
 	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 	[[ "$phase" == pre ]] || stamp="${phase}-${stamp}"

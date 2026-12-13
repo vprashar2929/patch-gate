@@ -161,8 +161,10 @@ haproxy_health() {
 			else
 				info "VIP $vip is local"
 			fi
-		else
+		elif [[ $? -eq 1 ]]; then
 			info "VIP $vip is not local; its owner is not checked remotely"
+		else
+			note_block "could not determine whether VIP $vip is local"
 		fi
 		blocks="$CHECK_BLOCK"
 		while IFS= read -r port; do
@@ -249,8 +251,11 @@ haproxy_vips() {
 	' /etc/keepalived/keepalived.conf
 }
 
+# 0 = local, 1 = absent, 2 = address lookup failed.
 haproxy_holds_ip() {
-	ip -4 -o addr show | awk -v ip="$1" 'index($4, ip "/") == 1 { found = 1 } END { exit !found }'
+	local addresses
+	addresses="$(ip -4 -o addr show)" || return 2
+	awk -v ip="$1" 'index($4, ip "/") == 1 { found = 1 } END { exit !found }' <<<"$addresses"
 }
 
 haproxy_unit_state() {
@@ -273,6 +278,9 @@ haproxy_prepare() {
 		[[ -n "$vip" ]] || continue
 		if haproxy_holds_ip "$vip"; then
 			held+=("$vip")
+		elif [[ $? -ne 1 ]]; then
+			note_block "could not determine whether VIP $vip is local. No services were masked."
+			return 0
 		fi
 	done <"$ARTIFACT_DIR/haproxy-vips.txt"
 	if [[ ${#held[@]} -eq 0 ]]; then
@@ -294,6 +302,9 @@ haproxy_prepare() {
 		for ip in "${held[@]}"; do
 			if haproxy_holds_ip "$ip"; then
 				still=1
+			elif [[ $? -ne 1 ]]; then
+				note_block "could not verify that VIP $ip left this host. Keepalived remains masked."
+				return 0
 			fi
 		done
 		[[ "$still" -eq 0 ]] && break

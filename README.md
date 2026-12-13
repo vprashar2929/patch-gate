@@ -30,9 +30,14 @@ Run a fresh `pre` before patching with this version. It saves the matched roles
 in `roles.txt`. Automatic `post` requires a pre directory from this host and
 blocks if a previously checked role disappears, including lost NFS exports or
 a missing role script. Use `post <directory> --role NAME` to check the host and
-only the selected pre role. When given a pre directory, `prepare` checks the
-same required host files before changing services. Older directories without
-`roles.txt` can still be used for HAProxy `resume` if the HAProxy baseline is intact.
+only the selected pre role.
+
+With a supplied pre directory, `prepare` checks the required host files and
+rejects missing, unreadable or blocked results. Inspect any `REVIEW` findings
+before proceeding. A previous `BLOCK` does not prevent `resume`. Automatic
+`prepare` and `resume` block before changing services if a recorded HAProxy,
+Kubernetes or Redis role is missing. HAProxy `resume` still accepts an older
+pre directory without `roles.txt` when the HAProxy baseline is intact.
 
 ## What to copy
 
@@ -94,6 +99,8 @@ pre_artifact='/path/printed/by/pre'
 rediscover expected ports from a stopped HAProxy process. A missing baseline or
 changed VIP list blocks. If `pre` recorded Keepalived, the unit must still be
 detectable during `prepare`, `post` and `resume`. A masked unit counts as present.
+If the local address lookup fails, `prepare` stops. If Keepalived was already
+masked when the lookup failed, verify VIP ownership before running `resume`.
 During a masked `post`, only the captured HAProxy sockets
 are deferred from the host comparison; unrelated missing listeners still block.
 `resume` validates configuration before starting services and checks every original
