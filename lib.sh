@@ -19,17 +19,32 @@ PRE_DIR=""
 # shellcheck disable=SC2034
 VA_PHASE=""
 
-header() {
-	echo
-	printf '%s\n' "--------------------------------------------------"
-	echo "  $*"
-	printf '%s\n' "--------------------------------------------------"
+# Keep labels readable with any terminal font and keep escapes out of logs.
+print_label() {
+	if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
+		printf '  \033[1;%sm%s\033[0m' "$1" "$2"
+	else
+		printf '  %s' "$2"
+	fi
 }
 
-info() { echo "  $*"; }
-ok() { echo "  ok    $*"; }
-warn() { echo "  warn  $*"; }
-err() { echo "  fail  $*"; }
+header() {
+	printf '\n'
+	print_label 36 "$*"
+	printf '\n  %s\n' '----------------------------------------------------------'
+}
+
+status_line() {
+	local label
+	printf -v label '%-8s' "[$2]"
+	print_label "$1" "$label"
+	printf '  %s\n' "$3"
+}
+
+info() { status_line 36 INFO "$*"; }
+ok() { status_line 32 PASS "$*"; }
+warn() { status_line 33 REVIEW "$*"; }
+err() { status_line 31 BLOCK "$*"; }
 
 note_pass() {
 	CHECK_PASS=$((CHECK_PASS + 1))
@@ -217,20 +232,32 @@ write_artifact() {
 }
 
 summary_exit() {
-	header "Result"
-	info "pass    $CHECK_PASS"
-	info "review  $CHECK_REVIEW"
-	info "block   $CHECK_BLOCK"
-	info "artifact  $ARTIFACT_DIR"
-	echo
+	local level message
+	header "Summary | $VA_PHASE"
+	printf '  PASS %d    REVIEW %d    BLOCK %d\n' "$CHECK_PASS" "$CHECK_REVIEW" "$CHECK_BLOCK"
+	if ((CHECK_BLOCK || CHECK_REVIEW)); then
+		printf '\n'
+		# Replay findings without counting them or appending to results.tsv again.
+		while IFS=$'\t' read -r level message; do
+			case "$level" in
+			BLOCK) err "$message" ;;
+			REVIEW) warn "$message" ;;
+			esac
+		done <"$ARTIFACT_DIR/results.tsv"
+		printf '\n'
+	fi
+	printf '  Artifact  %s\n\n' "$ARTIFACT_DIR"
 	if [[ "$CHECK_BLOCK" -gt 0 ]]; then
-		err "blocked. Do not start dnf while this exit code is 2."
+		case "$VA_PHASE" in
+		post | resume) err "Exit 2. Verify recovery before moving to the next host." ;;
+		*) err "Exit 2. Resolve the failed checks before starting dnf." ;;
+		esac
 		return 2
 	fi
 	if [[ "$CHECK_REVIEW" -gt 0 ]]; then
-		warn "review the items above before dnf or before leaving the host."
+		warn "Exit 1. Review the flagged checks before continuing."
 		return 1
 	fi
-	ok "checks passed"
+	ok "Exit 0. Checks passed."
 	return 0
 }
