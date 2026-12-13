@@ -21,6 +21,13 @@ haproxy_matches() {
 	haproxy_present haproxy.service
 }
 
+# A failed recheck must not turn a previously detected unit into an optional one.
+haproxy_require_unit() {
+	haproxy_present "$1" && return 0
+	note_block "$1 was detected earlier but cannot be detected now"
+	return 1
+}
+
 # Pre blocks on a mask. Post and repeated prepare accept an inactive masked
 # service: the mask keeps the VIP away until resume.
 haproxy_service_note() {
@@ -68,7 +75,9 @@ haproxy_config_check() {
 	else
 		note_block "haproxy config test failed; see haproxy-check.txt"
 	fi
+	HAPROXY_HAS_KEEPALIVED=false
 	if haproxy_present keepalived.service; then
+		HAPROXY_HAS_KEEPALIVED=true
 		sudo /usr/sbin/keepalived -t -f /etc/keepalived/keepalived.conf >"$ARTIFACT_DIR/keepalived-check.txt" 2>&1 || rc=$?
 		printf '%s\n' "$rc" >"$ARTIFACT_DIR/keepalived-check.exit-code"
 		if [[ "$rc" -eq 0 ]]; then
@@ -142,7 +151,8 @@ haproxy_minio_health() {
 
 haproxy_health() {
 	local vip port ports_file blocks listeners="$ARTIFACT_DIR/haproxy-listeners.txt"
-	haproxy_present keepalived.service || return 0
+	$HAPROXY_HAS_KEEPALIVED || return 0
+	haproxy_require_unit keepalived.service || return 0
 	if [[ ! -s "$ARTIFACT_DIR/haproxy-vips.txt" ]]; then
 		info "VIP and MinIO probes skipped: no validated IPv4 VIPs"
 		return 0
@@ -199,7 +209,7 @@ haproxy_baseline_check() {
 
 haproxy_collect() {
 	haproxy_service_note haproxy.service
-	if haproxy_present keepalived.service; then haproxy_service_note keepalived.service; fi
+	if $HAPROXY_HAS_KEEPALIVED; then haproxy_service_note keepalived.service; fi
 	if ! sudo ss -H -lntp | awk '/"haproxy"/ {print $1,$4}' | sort -u >"$ARTIFACT_DIR/haproxy-listeners.txt"; then
 		note_block "could not read local HAProxy listeners"
 	elif [[ "$(haproxy_unit_state haproxy.service UnitFileState)" != masked &&
@@ -270,10 +280,11 @@ haproxy_prepare() {
 	haproxy_config_check || true
 	haproxy_collect
 	[[ "$CHECK_BLOCK" -eq "$blocks" ]] || return 0
-	if ! haproxy_present keepalived.service; then
+	if ! $HAPROXY_HAS_KEEPALIVED; then
 		note_pass "keepalived is not installed. No VIP was moved."
 		return 0
 	fi
+	haproxy_require_unit keepalived.service || return 0
 	while IFS= read -r vip; do
 		[[ -n "$vip" ]] || continue
 		if haproxy_holds_ip "$vip"; then
@@ -334,10 +345,7 @@ haproxy_prepare() {
 
 haproxy_start_unmasked() {
 	local unit="$1"
-	if ! haproxy_present "$unit"; then
-		note_pass "$unit is not installed"
-		return 0
-	fi
+	haproxy_require_unit "$unit" || return 1
 	if [[ "$(haproxy_unit_state "$unit" UnitFileState)" != "masked" ]]; then
 		if systemctl is-active --quiet "$unit"; then
 			note_pass "$unit is already active"
@@ -369,7 +377,11 @@ haproxy_resume() {
 		return 0
 	fi
 	haproxy_start_unmasked haproxy.service || return 0
-	haproxy_start_unmasked keepalived.service || return 0
+	if $HAPROXY_HAS_KEEPALIVED; then
+		haproxy_start_unmasked keepalived.service || return 0
+	else
+		note_pass "keepalived.service is not installed"
+	fi
 	haproxy_collect
 }
 
