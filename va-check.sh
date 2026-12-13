@@ -283,17 +283,17 @@ begin_stamp() {
 }
 
 print_banner() {
-	header "patch-gate ($VA_PHASE)"
-	info "host      $(hostname -s)"
-	info "artifact  $ARTIFACT_DIR"
+	header "PATCH-GATE | $VA_PHASE"
+	printf '  Host      %s\n' "$(hostname -s)"
+	printf '  Artifact  %s\n' "$ARTIFACT_DIR"
 	if [[ -n "$PRE_DIR" ]]; then
-		info "pre       $PRE_DIR"
+		printf '  Baseline  %s\n' "$PRE_DIR"
 	fi
 	if [[ -n "$ONLY_ROLES" ]]; then
-		info "roles     $ONLY_ROLES"
+		printf '  Roles     %s\n' "$ONLY_ROLES"
 	fi
 	if [[ -n "$TARGET_NODE" ]]; then
-		info "node      $TARGET_NODE"
+		printf '  Node      %s\n' "$TARGET_NODE"
 	fi
 }
 
