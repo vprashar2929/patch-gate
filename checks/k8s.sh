@@ -17,9 +17,9 @@ k8s_matches() {
 k8s_version() {
 	local bin="$1" out="$2"
 	if [[ -x "$bin" ]]; then
-		"$bin" --version >"$out" 2>&1 || true
+		"$bin" --version >"$out" 2>"$out.err"
 	else
-		sudo "$bin" --version >"$out" 2>&1 || true
+		sudo "$bin" --version >"$out" 2>"$out.err"
 	fi
 }
 
@@ -269,15 +269,14 @@ k8s_etcd() {
 k8s_collect() {
 	k8s_unit kubelet.service
 	k8s_unit containerd.service
-	k8s_version /usr/local/bin/containerd "$ARTIFACT_DIR/containerd-version.txt"
-	k8s_version /usr/local/bin/kubelet "$ARTIFACT_DIR/kubelet-version.txt"
-	local cver
-	cver="$(head -n 1 "$ARTIFACT_DIR/containerd-version.txt" 2>/dev/null || true)"
-	if [[ -n "$cver" ]]; then
-		note_pass "containerd $cver"
+	local version="$ARTIFACT_DIR/containerd-version.txt"
+	if k8s_version /usr/local/bin/containerd "$version" && [[ -s "$version" ]]; then
+		note_pass "containerd $(head -n 1 "$version")"
 	else
-		note_block "containerd version command produced no output"
+		note_block "could not read containerd version. See containerd-version.txt.err"
 	fi
+	k8s_version /usr/local/bin/kubelet "$ARTIFACT_DIR/kubelet-version.txt" ||
+		note_review "could not read kubelet version"
 	k8s_crictl
 	k8s_etcd
 	k8s_readyz
@@ -289,7 +288,7 @@ k8s_pre() {
 
 k8s_post() {
 	k8s_collect
-	if [[ -f "$PRE_DIR/containerd-version.txt" ]]; then
+	if [[ -s "$PRE_DIR/containerd-version.txt" && -s "$ARTIFACT_DIR/containerd-version.txt" ]]; then
 		local pre post
 		pre="$(head -n 1 "$PRE_DIR/containerd-version.txt")"
 		post="$(head -n 1 "$ARTIFACT_DIR/containerd-version.txt")"
@@ -364,11 +363,17 @@ k8s_control_plane() {
 }
 
 k8s_unschedulable() {
-	k8s_kubectl get node "$1" -o jsonpath='{.spec.unschedulable}' 2>>"$ARTIFACT_DIR/k8s-nodes.err" || true
+	local value
+	value="$(k8s_kubectl get node "$1" -o jsonpath='{.spec.unschedulable}' 2>>"$ARTIFACT_DIR/k8s-nodes.err")" || return 1
+	# An unset field means schedulable only after a successful lookup.
+	case "$value" in
+	true | false | "") printf '%s\n' "${value:-false}" ;;
+	*) return 1 ;;
+	esac
 }
 
 k8s_ready() {
-	k8s_kubectl get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>>"$ARTIFACT_DIR/k8s-nodes.err" || true
+	k8s_kubectl get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>>"$ARTIFACT_DIR/k8s-nodes.err"
 }
 
 # etcdctl table rows. endpoint, id, is-leader, is-learner, errors.
@@ -522,7 +527,7 @@ k8s_other_cordoned_masters() {
 			-o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.unschedulable}{"\n"}{end}' \
 			>>"$ARTIFACT_DIR/k8s-control-plane.txt" 2>>"$ARTIFACT_DIR/k8s-nodes.err" || return 2
 	done
-	sort -u "$ARTIFACT_DIR/k8s-control-plane.txt" -o "$ARTIFACT_DIR/k8s-control-plane.txt"
+	sort -u "$ARTIFACT_DIR/k8s-control-plane.txt" -o "$ARTIFACT_DIR/k8s-control-plane.txt" || return 2
 	while IFS=$'\t' read -r name unsched; do
 		[[ -n "$name" && "$name" != "$node" && "$unsched" == "true" ]] || continue
 		printf '%s' "$name"
@@ -569,8 +574,11 @@ k8s_prepare_master_etcd() {
 		note_block "an etcd voter is unhealthy. $node was not drained."
 		return 1
 	fi
-	k8s_kubectl get node "$node" -o jsonpath='{range .status.addresses[*]}{.address}{"\n"}{end}' \
-		>"$ARTIFACT_DIR/k8s-node-addresses.txt" 2>>"$ARTIFACT_DIR/k8s-nodes.err" || true
+	if ! k8s_kubectl get node "$node" -o jsonpath='{range .status.addresses[*]}{.address}{"\n"}{end}' \
+		>"$ARTIFACT_DIR/k8s-node-addresses.txt" 2>>"$ARTIFACT_DIR/k8s-nodes.err"; then
+		note_block "could not read addresses for $node. It was not drained."
+		return 1
+	fi
 	k8s_etcd_member_fields "$ARTIFACT_DIR/etcd-members.txt" >"$ARTIFACT_DIR/etcd-member-fields.txt"
 	if ! member="$(k8s_etcd_member_id "$ARTIFACT_DIR/etcd-member-fields.txt" "$node" "$ARTIFACT_DIR/k8s-node-addresses.txt")"; then
 		note_block "no single etcd member matches $node. $node was not drained."
@@ -675,7 +683,7 @@ k8s_capture_pods() {
 
 # Same cordon and drain for a worker and a master. DaemonSets and static pods stay.
 k8s_cordon_drain() {
-	local node="$1" why
+	local node="$1" why unsched
 	local drain_status=()
 	if ! k8s_capture_pods before; then
 		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-pods-before.err")"
@@ -686,7 +694,11 @@ k8s_cordon_drain() {
 		note_block "kubectl cordon failed${why:+: $why}"
 		return 0
 	fi
-	if [[ "$(k8s_unschedulable "$node")" != "true" ]]; then
+	if ! unsched="$(k8s_unschedulable "$node")"; then
+		note_block "could not verify cordon for $node. Drain was not run."
+		return 0
+	fi
+	if [[ "$unsched" != "true" ]]; then
 		note_block "$node is not SchedulingDisabled after cordon"
 		return 0
 	fi
@@ -723,16 +735,6 @@ k8s_cordon_drain() {
 # that member leads. Static etcd and API pods stay.
 k8s_prepare() {
 	local why other rc
-	if [[ -z "${TARGET_NODE:-}" ]]; then
-		if unit_loaded etcd.service; then
-			note_pass "no node was named. This master was not drained."
-			info "from this master: ./va-check.sh prepare --node <node>"
-		else
-			note_pass "this worker was not drained from here"
-			info "from a master: ./va-check.sh prepare --node $(hostname -s)"
-		fi
-		return 0
-	fi
 	if ! k8s_kubectl get nodes >/dev/null 2>"$ARTIFACT_DIR/k8s-nodes.err"; then
 		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
 		note_block "kubectl cannot list nodes from this host${why:+: $why}"
@@ -764,29 +766,26 @@ k8s_prepare() {
 }
 
 k8s_resume() {
-	local ready why
-	if [[ -z "${TARGET_NODE:-}" ]]; then
-		if unit_loaded etcd.service; then
-			note_pass "no node was named. Nothing was uncordoned."
-			info "from this master: ./va-check.sh resume --node <node>"
-		else
-			note_pass "this worker was not uncordoned from here"
-			info "from a master: ./va-check.sh resume --node $(hostname -s)"
-		fi
-		return 0
-	fi
+	local ready why unsched
 	if ! k8s_kubectl get nodes >/dev/null 2>"$ARTIFACT_DIR/k8s-nodes.err"; then
 		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
 		note_block "kubectl cannot list nodes from this host${why:+: $why}"
 		return 0
 	fi
 	k8s_resolve_node "$TARGET_NODE" || return 0
-	ready="$(k8s_ready "$K8S_NODE")"
+	if ! ready="$(k8s_ready "$K8S_NODE")"; then
+		note_block "could not read Ready for $K8S_NODE. Uncordon was not run."
+		return 0
+	fi
 	if [[ "$ready" != "True" ]]; then
 		note_block "$K8S_NODE Ready is ${ready:-empty}. uncordon was not run."
 		return 0
 	fi
-	if [[ "$(k8s_unschedulable "$K8S_NODE")" != "true" ]]; then
+	if ! unsched="$(k8s_unschedulable "$K8S_NODE")"; then
+		note_block "could not read scheduling state for $K8S_NODE. Uncordon was not run."
+		return 0
+	fi
+	if [[ "$unsched" == "false" ]]; then
 		note_pass "$K8S_NODE is Ready and already schedulable"
 		return 0
 	fi
@@ -795,7 +794,11 @@ k8s_resume() {
 		note_block "kubectl uncordon failed${why:+: $why}"
 		return 0
 	fi
-	if [[ "$(k8s_unschedulable "$K8S_NODE")" == "true" ]]; then
+	if ! unsched="$(k8s_unschedulable "$K8S_NODE")"; then
+		note_block "could not verify scheduling state after uncordoning $K8S_NODE"
+		return 0
+	fi
+	if [[ "$unsched" == "true" ]]; then
 		note_block "$K8S_NODE is still unschedulable after uncordon"
 		return 0
 	fi

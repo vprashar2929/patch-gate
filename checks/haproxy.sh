@@ -21,6 +21,13 @@ haproxy_matches() {
 	haproxy_present haproxy.service
 }
 
+# A failed recheck must not turn a previously detected unit into an optional one.
+haproxy_require_unit() {
+	haproxy_present "$1" && return 0
+	note_block "$1 was detected earlier but cannot be detected now"
+	return 1
+}
+
 # Pre blocks on a mask. Post and repeated prepare accept an inactive masked
 # service: the mask keeps the VIP away until resume.
 haproxy_service_note() {
@@ -68,7 +75,9 @@ haproxy_config_check() {
 	else
 		note_block "haproxy config test failed; see haproxy-check.txt"
 	fi
+	HAPROXY_HAS_KEEPALIVED=false
 	if haproxy_present keepalived.service; then
+		HAPROXY_HAS_KEEPALIVED=true
 		sudo /usr/sbin/keepalived -t -f /etc/keepalived/keepalived.conf >"$ARTIFACT_DIR/keepalived-check.txt" 2>&1 || rc=$?
 		printf '%s\n' "$rc" >"$ARTIFACT_DIR/keepalived-check.exit-code"
 		if [[ "$rc" -eq 0 ]]; then
@@ -90,6 +99,8 @@ haproxy_config_check() {
 		elif [[ "$VA_PHASE" != pre ]] && ! cmp -s "$PRE_DIR/haproxy-vips.txt" "$ARTIFACT_DIR/haproxy-vips.txt"; then
 			note_block "VIP configuration changed or missing from pre; see haproxy-vips.txt"
 		fi
+	elif [[ "$VA_PHASE" != pre && (-f "$PRE_DIR/keepalived-config.sha256" || -f "$PRE_DIR/haproxy-vips.txt") ]]; then
+		note_block "keepalived.service was present during pre but cannot be detected now"
 	fi
 	[[ "$CHECK_BLOCK" -eq "$blocks" ]]
 }
@@ -140,7 +151,8 @@ haproxy_minio_health() {
 
 haproxy_health() {
 	local vip port ports_file blocks listeners="$ARTIFACT_DIR/haproxy-listeners.txt"
-	haproxy_present keepalived.service || return 0
+	$HAPROXY_HAS_KEEPALIVED || return 0
+	haproxy_require_unit keepalived.service || return 0
 	if [[ ! -s "$ARTIFACT_DIR/haproxy-vips.txt" ]]; then
 		info "VIP and MinIO probes skipped: no validated IPv4 VIPs"
 		return 0
@@ -159,8 +171,10 @@ haproxy_health() {
 			else
 				info "VIP $vip is local"
 			fi
-		else
+		elif [[ $? -eq 1 ]]; then
 			info "VIP $vip is not local; its owner is not checked remotely"
+		else
+			note_block "could not determine whether VIP $vip is local"
 		fi
 		blocks="$CHECK_BLOCK"
 		while IFS= read -r port; do
@@ -183,17 +197,19 @@ haproxy_health() {
 
 # All maintenance phases take the original pre directory; never guess a baseline.
 haproxy_baseline_check() {
-	if [[ -z "$PRE_DIR" || ! -s "$PRE_DIR/haproxy-listeners.txt" ]] ||
-		[[ "$(cat "$PRE_DIR/phase" 2>/dev/null)" != pre ]] ||
-		! grep -Fxq "hostname $(hostname -s)" "$PRE_DIR/identity.txt" 2>/dev/null; then
+	if [[ -z "$PRE_DIR" || ! -s "$PRE_DIR/haproxy-listeners.txt" ]]; then
 		note_block "a pre-check directory from this host with HAProxy listeners is required; pass it to prepare, post and resume"
+		return 1
+	fi
+	if [[ "$VA_PHASE" == prepare ]] && ! grep -Fxq haproxy "$PRE_DIR/roles.txt"; then
+		note_block "haproxy is missing from the pre role list. Run a fresh pre before prepare."
 		return 1
 	fi
 }
 
 haproxy_collect() {
 	haproxy_service_note haproxy.service
-	if haproxy_present keepalived.service; then haproxy_service_note keepalived.service; fi
+	if $HAPROXY_HAS_KEEPALIVED; then haproxy_service_note keepalived.service; fi
 	if ! sudo ss -H -lntp | awk '/"haproxy"/ {print $1,$4}' | sort -u >"$ARTIFACT_DIR/haproxy-listeners.txt"; then
 		note_block "could not read local HAProxy listeners"
 	elif [[ "$(haproxy_unit_state haproxy.service UnitFileState)" != masked &&
@@ -220,7 +236,10 @@ haproxy_defer_masked_listeners() {
 	"$(haproxy_unit_state keepalived.service ActiveState)" == inactive ]] || return 0
 	haproxy_baseline_check || return 0
 	for file in "$@"; do
-		comm -23 "$file" "$PRE_DIR/haproxy-listeners.txt" >"$file.filtered" && mv "$file.filtered" "$file"
+		if ! comm -23 "$file" "$PRE_DIR/haproxy-listeners.txt" >"$file.filtered" || ! mv "$file.filtered" "$file"; then
+			note_block "could not filter masked HAProxy listeners"
+			return 1
+		fi
 	done
 	info "HAProxy listener recovery is deferred until resume; other host listeners are still checked"
 }
@@ -242,8 +261,11 @@ haproxy_vips() {
 	' /etc/keepalived/keepalived.conf
 }
 
+# 0 = local, 1 = absent, 2 = address lookup failed.
 haproxy_holds_ip() {
-	ip -4 -o addr show | awk -v ip="$1" 'index($4, ip "/") == 1 { found = 1 } END { exit !found }'
+	local addresses
+	addresses="$(ip -4 -o addr show)" || return 2
+	awk -v ip="$1" 'index($4, ip "/") == 1 { found = 1 } END { exit !found }' <<<"$addresses"
 }
 
 haproxy_unit_state() {
@@ -258,14 +280,18 @@ haproxy_prepare() {
 	haproxy_config_check || true
 	haproxy_collect
 	[[ "$CHECK_BLOCK" -eq "$blocks" ]] || return 0
-	if ! haproxy_present keepalived.service; then
+	if ! $HAPROXY_HAS_KEEPALIVED; then
 		note_pass "keepalived is not installed. No VIP was moved."
 		return 0
 	fi
+	haproxy_require_unit keepalived.service || return 0
 	while IFS= read -r vip; do
 		[[ -n "$vip" ]] || continue
 		if haproxy_holds_ip "$vip"; then
 			held+=("$vip")
+		elif [[ $? -ne 1 ]]; then
+			note_block "could not determine whether VIP $vip is local. No services were masked."
+			return 0
 		fi
 	done <"$ARTIFACT_DIR/haproxy-vips.txt"
 	if [[ ${#held[@]} -eq 0 ]]; then
@@ -287,6 +313,9 @@ haproxy_prepare() {
 		for ip in "${held[@]}"; do
 			if haproxy_holds_ip "$ip"; then
 				still=1
+			elif [[ $? -ne 1 ]]; then
+				note_block "could not verify that VIP $ip left this host. Keepalived remains masked."
+				return 0
 			fi
 		done
 		[[ "$still" -eq 0 ]] && break
@@ -316,10 +345,7 @@ haproxy_prepare() {
 
 haproxy_start_unmasked() {
 	local unit="$1"
-	if ! haproxy_present "$unit"; then
-		note_pass "$unit is not installed"
-		return 0
-	fi
+	haproxy_require_unit "$unit" || return 1
 	if [[ "$(haproxy_unit_state "$unit" UnitFileState)" != "masked" ]]; then
 		if systemctl is-active --quiet "$unit"; then
 			note_pass "$unit is already active"
@@ -351,7 +377,11 @@ haproxy_resume() {
 		return 0
 	fi
 	haproxy_start_unmasked haproxy.service || return 0
-	haproxy_start_unmasked keepalived.service || return 0
+	if $HAPROXY_HAS_KEEPALIVED; then
+		haproxy_start_unmasked keepalived.service || return 0
+	else
+		note_pass "keepalived.service is not installed"
+	fi
 	haproxy_collect
 }
 
