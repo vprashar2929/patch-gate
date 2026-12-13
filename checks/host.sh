@@ -7,38 +7,38 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 fi
 
 host_capture() {
-	local failed_tmp listeners_tmp
+	local blocks="$CHECK_BLOCK"
 	{
 		echo "hostname $(hostname -s)"
 		echo "fqdn $(hostname -f 2>/dev/null || hostname)"
 		ip -br -4 address 2>/dev/null || ip -4 addr show
-	} >"$ARTIFACT_DIR/identity.txt"
+	} >"$ARTIFACT_DIR/identity.txt" || note_block "could not capture host identity"
 
-	uname -r >"$ARTIFACT_DIR/kernel.txt"
-	cat /proc/sys/kernel/random/boot_id >"$ARTIFACT_DIR/boot_id"
+	uname -r >"$ARTIFACT_DIR/kernel.txt" || note_block "could not read kernel version"
+	cat /proc/sys/kernel/random/boot_id >"$ARTIFACT_DIR/boot_id" || note_block "could not read boot id"
 	if [[ -r /etc/redhat-release ]]; then
 		cat /etc/redhat-release >"$ARTIFACT_DIR/os-release.txt"
 	else
 		uname -s >"$ARTIFACT_DIR/os-release.txt"
 	fi
 
-	df -Pk / /var /boot >"$ARTIFACT_DIR/df.txt" 2>&1 || true
+	df -Pk / /var /boot >"$ARTIFACT_DIR/df.txt" 2>"$ARTIFACT_DIR/df.err" ||
+		note_block "could not read disk usage. See df.err"
 
-	failed_tmp="$ARTIFACT_DIR/failed-units.txt"
-	systemctl --failed --no-legend --plain --no-pager 2>/dev/null |
+	systemctl --failed --no-legend --plain --no-pager 2>"$ARTIFACT_DIR/failed-units.err" |
 		awk '$1 != "ds_agent.service" { print }' |
-		sort >"$failed_tmp" || true
+		sort >"$ARTIFACT_DIR/failed-units.txt" || note_block "could not list failed units. See failed-units.err"
 
-	listeners_tmp="$ARTIFACT_DIR/listeners.txt"
-	ss -H -lnt 2>/dev/null |
+	ss -H -lnt 2>"$ARTIFACT_DIR/listeners.err" |
 		awk '{ print $1, $4 }' |
-		sort -u >"$listeners_tmp" || true
+		sort -u >"$ARTIFACT_DIR/listeners.txt" || note_block "could not list TCP listeners. See listeners.err"
 
 	if systemctl is-active --quiet chronyd; then
 		echo active >"$ARTIFACT_DIR/chronyd.txt"
 	else
 		echo inactive >"$ARTIFACT_DIR/chronyd.txt"
 	fi
+	[[ "$CHECK_BLOCK" -eq "$blocks" ]]
 }
 
 host_judge_disk() {
@@ -60,7 +60,11 @@ host_judge_disk() {
 			else
 				print "PASS " mount " has " avail " KiB free (" use "% used)"
 		}
-	' "$ARTIFACT_DIR/df.txt")"
+	' "$ARTIFACT_DIR/df.txt")" || verdict=""
+	if [[ -z "$verdict" ]]; then
+		note_block "could not evaluate disk usage"
+		return 0
+	fi
 	local line kind rest
 	while IFS= read -r line; do
 		[[ -n "$line" ]] || continue
@@ -79,6 +83,10 @@ host_judge_common() {
 	local kernel boot chrony
 	kernel="$(cat "$ARTIFACT_DIR/kernel.txt")"
 	boot="$(cat "$ARTIFACT_DIR/boot_id")"
+	if [[ -z "$kernel" || -z "$boot" ]]; then
+		note_block "missing kernel version or boot id"
+		return 0
+	fi
 	note_pass "kernel $kernel"
 	note_pass "boot id $boot"
 	host_judge_disk
@@ -113,24 +121,28 @@ host_service_listeners() {
 
 host_pre() {
 	header "Host"
-	host_capture
+	host_capture || return 0
 	host_judge_common
 }
 
 host_post() {
 	header "Host"
-	host_capture
+	host_capture || return 0
 	local pre_boot post_boot pre_kernel post_kernel
 	pre_boot="$(tr -d '[:space:]' <"$PRE_DIR/boot_id")"
 	post_boot="$(tr -d '[:space:]' <"$ARTIFACT_DIR/boot_id")"
 	pre_kernel="$(tr -d '[:space:]' <"$PRE_DIR/kernel.txt")"
 	post_kernel="$(tr -d '[:space:]' <"$ARTIFACT_DIR/kernel.txt")"
-	if [[ "$pre_boot" == "$post_boot" ]]; then
+	if [[ -z "$pre_boot" || -z "$post_boot" ]]; then
+		note_block "missing boot id. Cannot verify reboot."
+	elif [[ "$pre_boot" == "$post_boot" ]]; then
 		note_block "boot id did not change. This host has not rebooted since the pre-check."
 	else
 		note_pass "boot id changed"
 	fi
-	if [[ "$pre_kernel" == "$post_kernel" ]]; then
+	if [[ -z "$pre_kernel" || -z "$post_kernel" ]]; then
+		note_block "missing kernel version"
+	elif [[ "$pre_kernel" == "$post_kernel" ]]; then
 		note_pass "kernel still $post_kernel"
 	else
 		note_pass "kernel changed from $pre_kernel to $post_kernel"
@@ -138,8 +150,9 @@ host_post() {
 	host_judge_disk
 	if [[ -s "$ARTIFACT_DIR/failed-units.txt" ]]; then
 		local new_failed
-		new_failed="$(comm -13 "$PRE_DIR/failed-units.txt" "$ARTIFACT_DIR/failed-units.txt" || true)"
-		if [[ -n "$new_failed" ]]; then
+		if ! new_failed="$(comm -13 "$PRE_DIR/failed-units.txt" "$ARTIFACT_DIR/failed-units.txt")"; then
+			note_block "could not compare failed units"
+		elif [[ -n "$new_failed" ]]; then
 			note_block "new failed units: $(printf '%s' "$new_failed" | tr '\n' ' ')"
 		else
 			note_pass "failed units are the same as the pre-check"
@@ -147,10 +160,13 @@ host_post() {
 	else
 		note_pass "no failed units besides ds_agent.service"
 	fi
-	host_service_listeners "$PRE_DIR/listeners.txt" "$ARTIFACT_DIR/listeners-service-pre.txt"
-	host_service_listeners "$ARTIFACT_DIR/listeners.txt" "$ARTIFACT_DIR/listeners-service.txt"
+	if ! host_service_listeners "$PRE_DIR/listeners.txt" "$ARTIFACT_DIR/listeners-service-pre.txt" ||
+		! host_service_listeners "$ARTIFACT_DIR/listeners.txt" "$ARTIFACT_DIR/listeners-service.txt"; then
+		note_block "could not read service listeners for comparison"
+		return 0
+	fi
 	if declare -F haproxy_defer_masked_listeners >/dev/null && want_role haproxy; then
-		haproxy_defer_masked_listeners "$ARTIFACT_DIR/listeners-service-pre.txt" "$ARTIFACT_DIR/listeners-service.txt"
+		haproxy_defer_masked_listeners "$ARTIFACT_DIR/listeners-service-pre.txt" "$ARTIFACT_DIR/listeners-service.txt" || return 0
 	fi
 	compare_line_sets "service listeners" \
 		"$ARTIFACT_DIR/listeners-service-pre.txt" \
