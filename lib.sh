@@ -74,7 +74,7 @@ docker_ps() {
 	local fmt='{{.Names}} {{.Image}} {{.Status}} {{.Ports}}'
 	if docker ps --format "$fmt" >/dev/null 2>&1; then
 		docker ps --format "$fmt"
-		return 0
+		return
 	fi
 	sudo docker ps --format "$fmt"
 }
@@ -182,7 +182,7 @@ sudo_hold() {
 # the password prompt and then blaming the file.
 sudo_file_nonempty() {
 	local file="$1"
-	if sudo -n /usr/bin/test -s -- "$file" 2>"$ARTIFACT_DIR/sudo-test.err"; then
+	if sudo -n /usr/bin/test -s "$file" 2>"$ARTIFACT_DIR/sudo-test.err"; then
 		return 0
 	fi
 	if grep -Eq 'password is required|timed out reading password|no tty present|a terminal is required' \
@@ -196,8 +196,11 @@ sudo_file_nonempty() {
 compare_line_sets() {
 	local label="$1" pre_file="$2" post_file="$3"
 	local missing="" added=""
-	missing="$(comm -23 "$pre_file" "$post_file" || true)"
-	added="$(comm -13 "$pre_file" "$post_file" || true)"
+	if ! missing="$(comm -23 "$pre_file" "$post_file")" ||
+		! added="$(comm -13 "$pre_file" "$post_file")"; then
+		note_block "could not compare $label"
+		return 1
+	fi
 	if [[ -z "$missing" && -z "$added" ]]; then
 		note_pass "$label unchanged"
 		return 0

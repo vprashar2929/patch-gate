@@ -26,6 +26,14 @@ Exit 0 is a pass. Exit 1 needs review. Exit 2 is a block. Exit 2 from
 artifact. For HAProxy, both `prepare` and `resume` take that pre artifact
 directory; see the HAProxy sequence below.
 
+Run a fresh `pre` before patching with this version. It saves the matched roles
+in `roles.txt`. Automatic `post` requires a pre directory from this host and
+blocks if a previously checked role disappears, including lost NFS exports or
+a missing role script. Use `post <directory> --role NAME` to check the host and
+only the selected pre role. When given a pre directory, `prepare` checks the
+same required host files before changing services. Older directories without
+`roles.txt` can still be used for HAProxy `resume` if the HAProxy baseline is intact.
+
 ## What to copy
 
 Copy `va-check.sh`, `lib.sh`, `checks/host.sh`, and the role file for each
@@ -46,8 +54,16 @@ rules.
 | GitLab | | | Registry dump, config tar, application tar |
 | Kafka, Consul, Vault, MinIO, Elasticsearch, Kong, NFS, nginx, Nexus, monitor, runners | Health checks only | | |
 
-For Kubernetes `prepare --node`, exit 0 confirms that cordon and drain completed
-and the evidence was saved. Workload recovery, critical-service checks and HAProxy
+Explicitly requesting an unknown role or an unsupported action blocks before
+any service changes. Redis requires a readable `/etc/redis/redis.conf` with
+an explicit `cluster-enabled yes` or `cluster-enabled no`. During `post` and
+`resume`, a Redis replica must report `master_link_status:up` and
+`master_sync_in_progress:0`. Missing replication data blocks recovery checks.
+
+Kubernetes `prepare` and `resume` require `--node` and run from a master.
+Giving `--node` selects only Kubernetes. For `prepare --node`, exit 0 confirms
+that cordon and drain completed and the evidence was saved.
+Workload recovery, critical-service checks and HAProxy
 maintenance remain manual. Pod inventories are saved before and after drain in
 text and JSON, alongside the drain log and exit codes. Missing pod inventories
 produce a review (exit 1); lookup, drain, logging or etcd safeguard failures block
@@ -76,7 +92,9 @@ pre_artifact='/path/printed/by/pre'
 
 `prepare`, `post` and `resume` use that original pre directory. They do not
 rediscover expected ports from a stopped HAProxy process. A missing baseline or
-changed VIP list blocks. During a masked `post`, only the captured HAProxy sockets
+changed VIP list blocks. If `pre` recorded Keepalived, the unit must still be
+detectable during `prepare`, `post` and `resume`. A masked unit counts as present.
+During a masked `post`, only the captured HAProxy sockets
 are deferred from the host comparison; unrelated missing listeners still block.
 `resume` validates configuration before starting services and checks every original
 HAProxy listener has returned, including ports above 30000. A masked `post` pass

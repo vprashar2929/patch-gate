@@ -18,9 +18,9 @@ set -u -o pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib.sh
-source "$ROOT/lib.sh"
+source "$ROOT/lib.sh" || exit 2
 # shellcheck source=checks/host.sh
-source "$ROOT/checks/host.sh"
+source "$ROOT/checks/host.sh" || exit 2
 
 SHOW_USAGE=false
 ONLY_ROLES=""
@@ -55,7 +55,7 @@ Commands:
   backup          write recovery copies for installed roles that define one
                   GitLab writes the registry dump, the config tar, and the
                   application tar. pre does not write those copies
-  post            compare the host with a pre artifact after your reboot
+  post            compare with a pre artifact from this host, including roles.txt
   resume          uncordon a Ready Kubernetes node, or unmask haproxy and keepalived
                   Redis is left on the role it has after reboot
 
@@ -76,7 +76,8 @@ programs. Those are the commands that write the three archives.
 Options:
   --role NAME     run only this role. pre and post still run the host checks
                   (repeat the flag for a second role)
-  --node NODE     Kubernetes node to cordon or uncordon. Run this on a master.
+  --node NODE     required for Kubernetes prepare and resume. Selects only k8s.
+                  Run this on a master.
   --help          show this help
 
 Examples:
@@ -111,13 +112,16 @@ parse_args() {
 		--role)
 			shift
 			[[ $# -gt 0 ]] || die "--role needs a name"
-			ONLY_ROLES="${ONLY_ROLES} $1"
+			[[ "$1" =~ ^[a-z0-9_]+$ && "$1" != host && -f "$ROOT/checks/$1.sh" ]] ||
+				die "unknown role or missing role file: $1"
+			ONLY_ROLES="${ONLY_ROLES:+$ONLY_ROLES }$1"
 			shift
 			;;
 		--node)
 			shift
 			[[ $# -gt 0 ]] || die "--node needs a node name"
-			[[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "--node has an unexpected character"
+			[[ -z "$TARGET_NODE" ]] || die "specify --node only once"
+			[[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid --node name"
 			TARGET_NODE="$1"
 			shift
 			;;
@@ -140,12 +144,7 @@ parse_args() {
 }
 
 want_role() {
-	local name="$1"
-	[[ -z "${ONLY_ROLES// /}" ]] && return 0
-	case " ${ONLY_ROLES} " in
-	*" ${name} "*) return 0 ;;
-	*) return 1 ;;
-	esac
+	[[ -z "$ONLY_ROLES" || " $ONLY_ROLES " == *" $1 "* ]]
 }
 
 load_roles() {
@@ -154,59 +153,76 @@ load_roles() {
 		base="$(basename "$f")"
 		[[ "$base" == "host.sh" ]] && continue
 		# shellcheck source=/dev/null
-		source "$f"
+		source "$f" || die "cannot load $f"
 	done
 }
 
 run_roles() {
 	local phase="$1"
-	local f base fn
+	local f base fn matched=(host)
 	for f in "$ROOT"/checks/*.sh; do
 		base="$(basename "$f" .sh)"
 		[[ "$base" == "host" ]] && continue
-		fn="${base}_matches"
-		if ! declare -F "$fn" >/dev/null; then
-			note_review "$base has no ${base}_matches function"
+		want_role "$base" || continue
+		if [[ "$phase" == post && -n "$ONLY_ROLES" ]] && ! grep -Fxq "$base" "$PRE_DIR/roles.txt"; then
+			note_block "$base was not checked during pre"
 			continue
 		fi
-		want_role "$base" || continue
+		fn="${base}_matches"
+		if ! declare -F "$fn" >/dev/null || ! declare -F "${base}_${phase}" >/dev/null; then
+			note_block "incomplete role file: $f"
+			continue
+		fi
 		if "$fn"; then
+			matched+=("$base")
 			header "Role $base"
-			if [[ "$phase" == "pre" ]]; then
-				"${base}_pre"
-			else
-				"${base}_post"
-			fi
-		elif [[ -n "${ONLY_ROLES// /}" ]]; then
+			"${base}_${phase}"
+		elif [[ -n "$ONLY_ROLES" ]]; then
 			note_block "$base was requested but is not present on this host"
 		fi
 	done
+	printf '%s\n' "${matched[@]}" >"$ARTIFACT_DIR/roles.txt" || die "cannot save roles.txt"
+	# Explicit --role selections were checked above. Automatic post must also
+	# catch roles whose service, exports, containers or script disappeared.
+	if [[ "$phase" == post && -z "$ONLY_ROLES" ]]; then
+		while IFS= read -r base; do
+			grep -Fxq -- "$base" "$ARTIFACT_DIR/roles.txt" ||
+				note_block "$base was checked during pre but is missing from post"
+		done <"$PRE_DIR/roles.txt"
+	fi
 }
 
-# Roles with no function for this action stay quiet. A requested missing role blocks.
-# backup with no match is a review. prepare and resume with no match pass,
-# because Kafka, Consul, and Vault have nothing to move.
+# Resolve the full selection before the first service change.
 run_role_action() {
 	local action="$1"
 	local quiet_pass="$2"
-	local f base fn ran=0
+	local f base fn roles=()
 	for f in "$ROOT"/checks/*.sh; do
 		base="$(basename "$f" .sh)"
 		[[ "$base" == "host" ]] && continue
-		fn="${base}_matches"
-		declare -F "$fn" >/dev/null || continue
-		declare -F "${base}_${action}" >/dev/null || continue
 		want_role "$base" || continue
+		if ! declare -F "${base}_${action}" >/dev/null; then
+			[[ -z "$ONLY_ROLES" ]] || note_block "$base does not support $action"
+			continue
+		fi
+		fn="${base}_matches"
+		declare -F "$fn" >/dev/null || die "incomplete role file: $f"
 		if "$fn"; then
-			header "Role $base $action"
-			"${base}_${action}"
-			ran=1
-		elif [[ -n "${ONLY_ROLES// /}" ]]; then
+			if [[ "$base" == k8s && -z "$TARGET_NODE" ]]; then
+				note_block "Kubernetes requires --node. Run ./va-check.sh $action --node <node> on a master."
+			fi
+			roles+=("$base")
+		elif [[ -n "$ONLY_ROLES" ]]; then
 			note_block "$base was requested but is not present on this host"
-			ran=1
 		fi
 	done
-	if [[ "$ran" -eq 0 ]]; then
+	[[ "$CHECK_BLOCK" -eq 0 ]] || return 0
+	for base in "${roles[@]}"; do
+		header "Role $base $action"
+		"${base}_${action}"
+		[[ "$CHECK_BLOCK" -eq 0 ]] || return 0
+	done
+	if [[ "${#roles[@]}" -eq 0 ]]; then
 		if [[ "$quiet_pass" == "pass" ]]; then
 			note_pass "no installed role needs $action on this host"
 		else
@@ -215,51 +231,40 @@ run_role_action() {
 	fi
 }
 
-begin_pre() {
-	local host stamp
-	host="$(hostname -s)"
-	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-	ARTIFACT_DIR="$VA_ROOT/${host}-${stamp}"
-	mkdir -p "$ARTIFACT_DIR"
-	printf '%s\n' "pre" >"$ARTIFACT_DIR/phase"
-	date -u +%Y-%m-%dT%H:%M:%SZ >"$ARTIFACT_DIR/started-at"
-	: >"$ARTIFACT_DIR/results.tsv"
-}
-
 begin_stamp() {
-	local phase="$1" host stamp
+	local phase="$1" host stamp file
+	host="$(hostname -s)" || die "cannot determine hostname"
 	if [[ -n "${2:-}" ]]; then
-		[[ -d "$2" ]] || die "pre artifact directory not found: $2"
-		PRE_DIR="$(cd "$2" && pwd)"
+		PRE_DIR="$(cd -- "$2" && pwd)" || die "cannot open pre artifact directory: $2"
+		if [[ "$(cat "$PRE_DIR/phase" 2>/dev/null)" != pre ]] ||
+			! grep -Fxq "hostname $host" "$PRE_DIR/identity.txt"; then
+			die "expected a pre artifact from $host: $PRE_DIR"
+		fi
 	fi
-	host="$(hostname -s)"
+	# Reject an unusable baseline before maintenance. Allow resume with an older pre.
+	if [[ "$phase" == post || ("$phase" == prepare && -n "$PRE_DIR") ]]; then
+		for file in boot_id kernel.txt failed-units.txt listeners.txt roles.txt; do
+			[[ -f "$PRE_DIR/$file" && -r "$PRE_DIR/$file" ]] ||
+				die "missing or unreadable $file in pre artifact: $PRE_DIR"
+		done
+		[[ -s "$PRE_DIR/boot_id" && -s "$PRE_DIR/kernel.txt" ]] || die "empty boot id or kernel version in pre artifact: $PRE_DIR"
+		grep -Fxq host "$PRE_DIR/roles.txt" || die "incomplete roles.txt in pre artifact: $PRE_DIR"
+	fi
 	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-	ARTIFACT_DIR="$VA_ROOT/${host}-${phase}-${stamp}"
-	mkdir -p "$ARTIFACT_DIR"
-	printf '%s\n' "$phase" >"$ARTIFACT_DIR/phase"
-	date -u +%Y-%m-%dT%H:%M:%SZ >"$ARTIFACT_DIR/started-at"
-	: >"$ARTIFACT_DIR/results.tsv"
+	[[ "$phase" == pre ]] || stamp="${phase}-${stamp}"
+	ARTIFACT_DIR="$VA_ROOT/${host}-${stamp}"
+	if ! mkdir -p "$VA_ROOT" || ! mkdir "$ARTIFACT_DIR" ||
+		! printf '%s\n' "$phase" >"$ARTIFACT_DIR/phase" ||
+		! date -u +%Y-%m-%dT%H:%M:%SZ >"$ARTIFACT_DIR/started-at" ||
+		! : >"$ARTIFACT_DIR/results.tsv"; then
+		die "cannot initialize $ARTIFACT_DIR"
+	fi
 	if [[ -n "$PRE_DIR" ]]; then
-		printf '%s\n' "$PRE_DIR" >"$ARTIFACT_DIR/pre-artifact"
+		printf '%s\n' "$PRE_DIR" >"$ARTIFACT_DIR/pre-artifact" || die "cannot record pre artifact"
 	fi
 	if [[ -n "$TARGET_NODE" ]]; then
-		printf '%s\n' "$TARGET_NODE" >"$ARTIFACT_DIR/target-node.txt"
+		printf '%s\n' "$TARGET_NODE" >"$ARTIFACT_DIR/target-node.txt" || die "cannot record target node"
 	fi
-}
-
-begin_post() {
-	local pre_arg="$1" host stamp
-	[[ -d "$pre_arg" ]] || die "pre artifact directory not found: $pre_arg"
-	PRE_DIR="$(cd "$pre_arg" && pwd)"
-	[[ -f "$PRE_DIR/boot_id" ]] || die "pre artifact is missing boot_id: $PRE_DIR"
-	host="$(hostname -s)"
-	stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-	ARTIFACT_DIR="$VA_ROOT/${host}-post-${stamp}"
-	mkdir -p "$ARTIFACT_DIR"
-	printf '%s\n' "post" >"$ARTIFACT_DIR/phase"
-	printf '%s\n' "$PRE_DIR" >"$ARTIFACT_DIR/pre-artifact"
-	date -u +%Y-%m-%dT%H:%M:%SZ >"$ARTIFACT_DIR/started-at"
-	: >"$ARTIFACT_DIR/results.tsv"
 }
 
 print_banner() {
@@ -269,8 +274,8 @@ print_banner() {
 	if [[ -n "$PRE_DIR" ]]; then
 		info "pre       $PRE_DIR"
 	fi
-	if [[ -n "${ONLY_ROLES// /}" ]]; then
-		info "roles     ${ONLY_ROLES# }"
+	if [[ -n "$ONLY_ROLES" ]]; then
+		info "roles     $ONLY_ROLES"
 	fi
 	if [[ -n "$TARGET_NODE" ]]; then
 		info "node      $TARGET_NODE"
@@ -279,7 +284,7 @@ print_banner() {
 
 cmd_pre() {
 	VA_PHASE="pre"
-	begin_pre
+	begin_stamp pre
 	print_banner
 	load_roles
 	host_pre
@@ -318,7 +323,7 @@ cmd_post() {
 	local pre_arg="${1:-}"
 	[[ -n "$pre_arg" ]] || die "post needs the pre artifact directory"
 	VA_PHASE="post"
-	begin_post "$pre_arg"
+	begin_stamp post "$pre_arg"
 	print_banner
 	load_roles
 	host_post
@@ -362,6 +367,16 @@ main() {
 	if $SHOW_USAGE; then
 		cmd_help
 		exit 0
+	fi
+	if [[ -n "$TARGET_NODE" ]]; then
+		[[ "$cmd" == prepare || "$cmd" == resume ]] || die "--node is only valid for prepare and resume"
+		[[ -z "$ONLY_ROLES" || "$ONLY_ROLES" == k8s ]] || die "--node selects only the k8s role"
+		[[ -f "$ROOT/checks/k8s.sh" ]] || die "--node requires checks/k8s.sh"
+		ONLY_ROLES=k8s
+	fi
+	[[ "${#REMAINING[@]}" -le 1 ]] || die "too many arguments for $cmd"
+	if [[ "$cmd" == pre || "$cmd" == backup ]]; then
+		[[ "${#REMAINING[@]}" -eq 0 ]] || die "$cmd takes no positional arguments"
 	fi
 	umask 077
 	case "$cmd" in

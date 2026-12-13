@@ -22,7 +22,18 @@ redis_load_config() {
 	REDIS_KEY=""
 	REDIS_CA=""
 	REDIS_CLUSTER=""
-	local line key val
+	local settings line key val
+	if ! settings="$(sudo awk '
+		$1 == "port" { print "port=" $2 }
+		$1 == "tls-port" { print "tls_port=" $2 }
+		$1 == "tls-cert-file" { print "cert=" $2 }
+		$1 == "tls-key-file" { print "key=" $2 }
+		$1 == "tls-ca-cert-file" { print "ca=" $2 }
+		$1 == "cluster-enabled" { print "cluster=" tolower($2) }
+	' /etc/redis/redis.conf)"; then
+		note_block "cannot read /etc/redis/redis.conf"
+		return 1
+	fi
 	while IFS= read -r line; do
 		key="${line%%=*}"
 		val="${line#*=}"
@@ -34,19 +45,19 @@ redis_load_config() {
 		ca) REDIS_CA="$val" ;;
 		cluster) REDIS_CLUSTER="$val" ;;
 		esac
-	done < <(sudo awk '
-		$1 == "port" { print "port=" $2 }
-		$1 == "tls-port" { print "tls_port=" $2 }
-		$1 == "tls-cert-file" { print "cert=" $2 }
-		$1 == "tls-key-file" { print "key=" $2 }
-		$1 == "tls-ca-cert-file" { print "ca=" $2 }
-		$1 == "cluster-enabled" { print "cluster=" $2 }
-	' /etc/redis/redis.conf)
+	done <<<"$settings"
+	if [[ "$REDIS_CLUSTER" != yes && "$REDIS_CLUSTER" != no ]]; then
+		note_block "cannot determine cluster-enabled from /etc/redis/redis.conf"
+		return 1
+	fi
 	{
 		echo "port=${REDIS_PORT}"
 		echo "tls_port=${REDIS_TLS_PORT}"
 		echo "cluster=${REDIS_CLUSTER}"
-	} >"$ARTIFACT_DIR/redis-config.txt"
+	} >"$ARTIFACT_DIR/redis-config.txt" || {
+		note_block "cannot save redis-config.txt"
+		return 1
+	}
 }
 
 # Ask once per run. Enter sends no AUTH. A typed password is passed only
@@ -139,6 +150,24 @@ redis_field() {
 	awk -F: -v k="$key" '$1 == k { gsub(/\r/, "", $2); print $2; exit }' "$file"
 }
 
+redis_check_recovery() {
+	local file="$1" role link sync
+	role="$(redis_field role "$file")"
+	case "$role" in
+	slave)
+		link="$(redis_field master_link_status "$file")"
+		sync="$(redis_field master_sync_in_progress "$file")"
+		if [[ "$link" == up && "$sync" == 0 ]]; then
+			note_pass "redis replica link is up and initial sync is complete"
+		else
+			note_block "redis replica master_link_status=${link:-missing}, master_sync_in_progress=${sync:-missing}"
+		fi
+		;;
+	master) note_pass "redis is a master" ;;
+	*) note_block "redis role is ${role:-missing}" ;;
+	esac
+}
+
 redis_judge() {
 	local info="$ARTIFACT_DIR/redis-cluster.txt"
 	local state slots_ok slots_fail slots_pfail known size
@@ -164,13 +193,26 @@ redis_judge() {
 	else
 		note_block "redis slots ok=${slots_ok:-missing} fail=${slots_fail:-missing} pfail=${slots_pfail:-missing}"
 	fi
-	note_pass "redis cluster_known_nodes ${known:-missing}, cluster_size ${size:-missing}"
-	redis_cli INFO replication >"$ARTIFACT_DIR/redis-replication.txt" 2>>"$ARTIFACT_DIR/redis-cluster.err" ||
+	if [[ "$known" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]]; then
+		note_pass "redis cluster_known_nodes $known, cluster_size $size"
+	else
+		note_block "redis CLUSTER INFO has missing or invalid membership counts"
+	fi
+	local replication="$ARTIFACT_DIR/redis-replication.txt" rc=0
+	redis_cli INFO replication >"$replication" 2>>"$ARTIFACT_DIR/redis-cluster.err" || rc=$?
+	if [[ "$VA_PHASE" == post || "$VA_PHASE" == resume ]]; then
+		if [[ "$rc" -ne 0 ]]; then
+			note_block "redis INFO replication failed. See redis-cluster.err"
+		else
+			redis_check_recovery "$replication"
+		fi
+	elif [[ "$rc" -ne 0 ]]; then
 		note_review "redis INFO replication failed"
+	fi
 }
 
 redis_pre() {
-	redis_load_config || note_block "cannot read /etc/redis/redis.conf"
+	redis_load_config || return 0
 	local unit
 	unit="$(systemctl list-units --type=service --all --no-legend 'redis*' 2>/dev/null | awk '{ print $1; exit }')"
 	if [[ -n "$unit" ]] && unit_active "$unit"; then
@@ -186,11 +228,8 @@ redis_pre() {
 # Redis rejects the command on the master. The patched node is left as a replica.
 # resume does not promote it again.
 redis_prepare() {
-	redis_load_config || {
-		note_block "cannot read /etc/redis/redis.conf"
-		return 0
-	}
-	if [[ "$REDIS_CLUSTER" != "yes" ]]; then
+	redis_load_config || return 0
+	if [[ "$REDIS_CLUSTER" == no ]]; then
 		note_pass "redis is not clustered. No failover was run."
 		return 0
 	fi
@@ -269,23 +308,14 @@ redis_prepare() {
 }
 
 redis_resume() {
-	redis_load_config || {
-		note_block "cannot read /etc/redis/redis.conf"
-		return 0
-	}
-	if [[ "$REDIS_CLUSTER" != "yes" ]]; then
+	redis_load_config || return 0
+	if [[ "$REDIS_CLUSTER" == no ]]; then
 		note_pass "redis is not clustered. No role was changed."
 		return 0
 	fi
 	redis_ask_password || return 0
 	redis_judge
-	local role
-	role="$(redis_field role "$ARTIFACT_DIR/redis-replication.txt")"
-	case "$role" in
-	slave) note_pass "redis is a replica. No failback was run." ;;
-	master) note_pass "redis is a master. No failback was run." ;;
-	*) note_block "redis role is ${role:-missing}" ;;
-	esac
+	info "No Redis failback was run."
 }
 
 redis_post() {
@@ -298,7 +328,9 @@ redis_post() {
 	post_known="$(redis_field cluster_known_nodes "$ARTIFACT_DIR/redis-cluster.txt")"
 	pre_size="$(redis_field cluster_size "$PRE_DIR/redis-cluster.txt")"
 	post_size="$(redis_field cluster_size "$ARTIFACT_DIR/redis-cluster.txt")"
-	if [[ "$pre_known" == "$post_known" && "$pre_size" == "$post_size" ]]; then
+	if [[ ! "$pre_known" =~ ^[0-9]+$ || ! "$pre_size" =~ ^[0-9]+$ ]]; then
+		note_block "redis pre-check has missing or invalid membership counts"
+	elif [[ "$pre_known" == "$post_known" && "$pre_size" == "$post_size" ]]; then
 		note_pass "redis cluster membership unchanged ($post_known nodes, $post_size shards)"
 	else
 		note_block "redis membership changed from ${pre_known}/${pre_size} to ${post_known}/${post_size}"

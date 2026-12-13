@@ -90,6 +90,8 @@ haproxy_config_check() {
 		elif [[ "$VA_PHASE" != pre ]] && ! cmp -s "$PRE_DIR/haproxy-vips.txt" "$ARTIFACT_DIR/haproxy-vips.txt"; then
 			note_block "VIP configuration changed or missing from pre; see haproxy-vips.txt"
 		fi
+	elif [[ "$VA_PHASE" != pre && (-f "$PRE_DIR/keepalived-config.sha256" || -f "$PRE_DIR/haproxy-vips.txt") ]]; then
+		note_block "keepalived.service was present during pre but cannot be detected now"
 	fi
 	[[ "$CHECK_BLOCK" -eq "$blocks" ]]
 }
@@ -183,10 +185,12 @@ haproxy_health() {
 
 # All maintenance phases take the original pre directory; never guess a baseline.
 haproxy_baseline_check() {
-	if [[ -z "$PRE_DIR" || ! -s "$PRE_DIR/haproxy-listeners.txt" ]] ||
-		[[ "$(cat "$PRE_DIR/phase" 2>/dev/null)" != pre ]] ||
-		! grep -Fxq "hostname $(hostname -s)" "$PRE_DIR/identity.txt" 2>/dev/null; then
+	if [[ -z "$PRE_DIR" || ! -s "$PRE_DIR/haproxy-listeners.txt" ]]; then
 		note_block "a pre-check directory from this host with HAProxy listeners is required; pass it to prepare, post and resume"
+		return 1
+	fi
+	if [[ "$VA_PHASE" == prepare ]] && ! grep -Fxq haproxy "$PRE_DIR/roles.txt"; then
+		note_block "haproxy is missing from the pre role list. Run a fresh pre before prepare."
 		return 1
 	fi
 }
@@ -220,7 +224,10 @@ haproxy_defer_masked_listeners() {
 	"$(haproxy_unit_state keepalived.service ActiveState)" == inactive ]] || return 0
 	haproxy_baseline_check || return 0
 	for file in "$@"; do
-		comm -23 "$file" "$PRE_DIR/haproxy-listeners.txt" >"$file.filtered" && mv "$file.filtered" "$file"
+		if ! comm -23 "$file" "$PRE_DIR/haproxy-listeners.txt" >"$file.filtered" || ! mv "$file.filtered" "$file"; then
+			note_block "could not filter masked HAProxy listeners"
+			return 1
+		fi
 	done
 	info "HAProxy listener recovery is deferred until resume; other host listeners are still checked"
 }

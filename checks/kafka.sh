@@ -215,8 +215,9 @@ kafka_judge_replication() {
 	fi
 	awk -F '\t' '{ print $1 }' "$parsed" | sort -n >"$ARTIFACT_DIR/kafka-replication-voters.txt"
 	if [[ -s "$ARTIFACT_DIR/kafka-configured-voters.txt" ]]; then
-		ids="$(comm -3 "$ARTIFACT_DIR/kafka-configured-voters.txt" "$ARTIFACT_DIR/kafka-replication-voters.txt" || true)"
-		if [[ -n "$ids" ]]; then
+		if ! ids="$(comm -3 "$ARTIFACT_DIR/kafka-configured-voters.txt" "$ARTIFACT_DIR/kafka-replication-voters.txt")"; then
+			note_block "could not compare kafka replication voters"
+		elif [[ -n "$ids" ]]; then
 			note_block "kafka replication voters do not match controller.quorum.voters"
 		fi
 	fi

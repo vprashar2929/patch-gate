@@ -89,7 +89,7 @@ gitlab_log_line() {
 gitlab_tar_entries() {
 	local tar="$1" err="$2" list n
 	list="$(mktemp "$ARTIFACT_DIR/tar-list.XXXXXX")"
-	if ! sudo_hold -q "$list" "$err" sudo /usr/bin/tar -tf -- "$tar"; then
+	if ! sudo_hold -q "$list" "$err" sudo /usr/bin/tar -tf "$tar"; then
 		rm -f "$list"
 		printf '%s' ""
 		return 1
