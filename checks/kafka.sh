@@ -183,6 +183,7 @@ kafka_judge_status() {
 # The screen shows each voter. The full table stays in the artifact.
 kafka_judge_replication() {
 	local src="$1" parsed ids leaders=0
+	local node local_state="" leader=""
 	parsed="$ARTIFACT_DIR/kafka-replication-offsets.txt"
 	awk '
 		$1 == "NodeId" {
@@ -199,9 +200,14 @@ kafka_judge_replication() {
 		note_block "kafka replication did not list a voter offset"
 		return 1
 	fi
+	node="$(kafka_prop node.id)"
 	while IFS="$(printf '\t')" read -r id offset lag state; do
 		[[ -n "$id" ]] || continue
+		if [[ "$id" == "$node" ]]; then
+			local_state="$state"
+		fi
 		if [[ "$state" == "Leader" ]]; then
+			leader="$id"
 			leaders=$((leaders + 1))
 		fi
 		if [[ "$offset" =~ ^[0-9]+$ && "$lag" == "0" ]]; then
@@ -212,6 +218,10 @@ kafka_judge_replication() {
 	done <"$parsed"
 	if [[ "$leaders" -ne 1 ]]; then
 		note_block "kafka replication reports $leaders leaders"
+	elif [[ "$local_state" == Leader ]]; then
+		info "Kafka KRaft controller role: LEADER (local node $node)"
+	elif [[ "$local_state" == Follower ]]; then
+		info "Kafka KRaft controller role: FOLLOWER (local node $node, leader $leader)"
 	fi
 	awk -F '\t' '{ print $1 }' "$parsed" | sort -n >"$ARTIFACT_DIR/kafka-replication-voters.txt"
 	if [[ -s "$ARTIFACT_DIR/kafka-configured-voters.txt" ]]; then
