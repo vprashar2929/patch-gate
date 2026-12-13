@@ -155,6 +155,9 @@ redis_check_recovery() {
 	role="$(redis_field role "$file")"
 	case "$role" in
 	slave)
+		if [[ "$VA_PHASE" == post ]]; then
+			info "redis role: REPLICA (slave)"
+		fi
 		link="$(redis_field master_link_status "$file")"
 		sync="$(redis_field master_sync_in_progress "$file")"
 		if [[ "$link" == up && "$sync" == 0 ]]; then
@@ -163,7 +166,13 @@ redis_check_recovery() {
 			note_block "redis replica master_link_status=${link:-missing}, master_sync_in_progress=${sync:-missing}"
 		fi
 		;;
-	master) note_pass "redis is a master" ;;
+	master)
+		if [[ "$VA_PHASE" == post ]]; then
+			note_pass "redis role: MASTER"
+		else
+			note_pass "redis is a master"
+		fi
+		;;
 	*) note_block "redis role is ${role:-missing}" ;;
 	esac
 }
