@@ -208,6 +208,12 @@ redis_judge() {
 		fi
 	elif [[ "$rc" -ne 0 ]]; then
 		note_review "redis INFO replication failed"
+	elif [[ "$VA_PHASE" == pre ]]; then
+		case "$(redis_field role "$replication")" in
+		master) info "redis role: MASTER" ;;
+		slave) info "redis role: REPLICA (slave)" ;;
+		*) info "redis role: UNKNOWN" ;;
+		esac
 	fi
 }
 
