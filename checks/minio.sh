@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # MinIO data-node checks. The application binary is not part of the OS patch.
 # Run the unit binary directly. sudo NOEXEC cannot start it.
-# Peers come from MINIO_VOLUMES, else the unit command, else this host on https:9000.
+# Peers come from MINIO_VOLUMES, else the unit command, else this host on port 9000.
 # A MINIO_SERVER_URL outside that pool is the front door.
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
@@ -17,7 +17,7 @@ minio_matches() {
 
 minio_health() {
 	local url="$1" name="$2" code why
-	code="$(curl -k --noproxy '*' -sS -o /dev/null -w '%{http_code}' \
+	code="$(curl -q -k --noproxy '*' -sS -o /dev/null -w '%{http_code}' \
 		--connect-timeout 5 --max-time 15 "$url" 2>"$ARTIFACT_DIR/minio-${name}.err" || true)"
 	printf '%s\n' "$code" >"$ARTIFACT_DIR/minio-${name}.code"
 	if [[ "$code" == "200" ]]; then
@@ -197,6 +197,22 @@ minio_pool() {
 	done < <(printf '%s\n' "$source" | awk '{ for (i = 1; i <= NF; i++) print $i }')
 }
 
+# Only probe the scheme when discovery supplied no URL. An HTTPS error
+# response still confirms TLS. Only a handshake failure (curl 35) permits HTTP.
+minio_local_endpoint() {
+	local addr="$1:9000" headers
+	local -a probe=(-q -ksSI --noproxy '*' --connect-timeout 5 --max-time 10)
+	if curl "${probe[@]}" -o /dev/null "https://$addr/minio/health/live" 2>"$ARTIFACT_DIR/minio-local-https.err"; then
+		printf 'https://%s\n' "$addr"
+	elif [[ $? -eq 35 ]] &&
+		headers="$(curl "${probe[@]}" "http://$addr/minio/health/live" 2>"$ARTIFACT_DIR/minio-local-http.err")" &&
+		grep -Eiq '^Server:[[:space:]]*MinIO[[:space:]]*$' <<<"$headers"; then
+		printf 'http://%s\n' "$addr"
+	else
+		return 1
+	fi
+}
+
 # Public API address when it is not one of the servers in the pool.
 minio_front_door() {
 	local pool="$1" url endpoint host
@@ -236,13 +252,17 @@ minio_collect() {
 			note_block "minio has no server pool and no local address"
 			return 0
 		fi
+		if ! base="$(minio_local_endpoint "$ip")"; then
+			note_block "could not determine the local minio protocol at $ip:9000. See minio-local-*.err"
+			return 0
+		fi
 		# A local probe is not evidence of pool membership.
 		targets="$ARTIFACT_DIR/minio-local.txt"
-		if ! printf 'https://%s:9000\n' "$ip" >"$targets"; then
+		if ! printf '%s\n' "$base" >"$targets"; then
 			note_block "could not save the local minio endpoint"
 			return 0
 		fi
-		note_review "minio pool discovery found no endpoints. Checking only the local server at $ip:9000."
+		note_review "minio pool discovery found no endpoints. Checking only the local server at $base."
 	fi
 	while IFS= read -r base; do
 		[[ -n "$base" ]] || continue
