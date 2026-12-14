@@ -14,10 +14,13 @@ monitor_matches() {
 }
 
 monitor_http() {
-	local url="$1" expect="$2" name="$3" body
-	body="$(curl -sS --max-time 10 "$url" 2>"$ARTIFACT_DIR/monitor-${name}.err" || true)"
-	printf '%s\n' "$body" >"$ARTIFACT_DIR/monitor-${name}.txt"
-	if printf '%s' "$body" | grep -q "$expect"; then
+	local url="$1" expect="$2" name="$3" code
+	local body="$ARTIFACT_DIR/monitor-${name}.txt"
+	if ! code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' "$url" 2>"$ARTIFACT_DIR/monitor-${name}.err")"; then
+		note_block "$name health request failed. See monitor-${name}.err"
+	elif [[ "$code" != 200 ]]; then
+		note_block "$name health returned HTTP ${code:-unknown}"
+	elif grep -Eq "$expect" "$body"; then
 		note_pass "$name health matched"
 	else
 		note_block "$name health did not match"
@@ -43,7 +46,7 @@ monitor_collect() {
 		else
 			note_block "grafana container is not up"
 		fi
-		monitor_http "http://127.0.0.1:3000/api/health" '"database"' grafana
+		monitor_http "http://127.0.0.1:3000/api/health" '"database"[[:space:]]*:[[:space:]]*"ok"' grafana
 	fi
 }
 

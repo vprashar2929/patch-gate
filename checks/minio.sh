@@ -183,7 +183,7 @@ minio_host() {
 # Server pool from MINIO_VOLUMES, otherwise from URLs on the unit command.
 # One scheme://host:port per line. The public MINIO_SERVER_URL is not a pool member.
 minio_pool() {
-	local source url expanded endpoint seen=""
+	local source url expanded
 	source="$(minio_setting MINIO_VOLUMES)"
 	if [[ -z "$source" ]]; then
 		source="$(systemctl show minio.service -p ExecStart --value 2>/dev/null | grep -oE 'https?://[^[:space:]"<>]+' || true)"
@@ -192,18 +192,7 @@ minio_pool() {
 		[[ -n "$url" ]] || continue
 		while IFS= read -r expanded; do
 			[[ -n "$expanded" ]] || continue
-			endpoint="$(minio_endpoint "$expanded" 2>/dev/null || true)"
-			[[ -n "$endpoint" ]] || continue
-			case "
-${seen}
-" in
-			*"
-${endpoint}
-"*) continue ;;
-			esac
-			seen="${seen}
-${endpoint}"
-			printf '%s\n' "$endpoint"
+			minio_endpoint "$expanded" 2>/dev/null || continue
 		done < <(minio_expand_ranges "$url")
 	done < <(printf '%s\n' "$source" | awk '{ for (i = 1; i <= NF; i++) print $i }')
 }
@@ -229,6 +218,7 @@ minio_collect() {
 		note_block "minio.service is not active"
 	fi
 	local bin ip base host port scheme path slug front
+	local targets="$ARTIFACT_DIR/minio-pool.txt"
 	bin="$(unit_exec_path minio.service)"
 	bin="${bin:-/usr/local/bin/minio}"
 	if "$bin" --version >"$ARTIFACT_DIR/minio-version.txt" 2>"$ARTIFACT_DIR/minio-version.err"; then
@@ -236,14 +226,23 @@ minio_collect() {
 	else
 		note_block "minio version failed: $(head -n 1 "$ARTIFACT_DIR/minio-version.err" 2>/dev/null || true)"
 	fi
-	minio_pool >"$ARTIFACT_DIR/minio-pool.txt"
-	if [[ ! -s "$ARTIFACT_DIR/minio-pool.txt" ]]; then
+	if ! minio_pool | sort -u >"$targets"; then
+		note_block "could not save minio pool"
+		return 0
+	fi
+	if [[ ! -s "$targets" ]]; then
 		ip="$(ip -4 -o addr show scope global 2>/dev/null | awk '{ split($4, a, "/"); print a[1]; exit }')"
 		if [[ -z "$ip" ]]; then
 			note_block "minio has no server pool and no local address"
 			return 0
 		fi
-		printf 'https://%s:9000\n' "$ip" >"$ARTIFACT_DIR/minio-pool.txt"
+		# A local probe is not evidence of pool membership.
+		targets="$ARTIFACT_DIR/minio-local.txt"
+		if ! printf 'https://%s:9000\n' "$ip" >"$targets"; then
+			note_block "could not save the local minio endpoint"
+			return 0
+		fi
+		note_review "minio pool discovery found no endpoints. Checking only the local server at $ip:9000."
 	fi
 	while IFS= read -r base; do
 		[[ -n "$base" ]] || continue
@@ -256,8 +255,8 @@ minio_collect() {
 			slug="${slug//=/_}"
 			minio_health "${scheme}://${host}:${port}/minio/health/${path}" "${host}-${port}-${slug}"
 		done
-	done <"$ARTIFACT_DIR/minio-pool.txt"
-	if front="$(minio_front_door "$ARTIFACT_DIR/minio-pool.txt")"; then
+	done <"$targets"
+	if front="$(minio_front_door "$targets")"; then
 		host="$(minio_host "$front")"
 		port="${front##*:}"
 		# shellcheck disable=SC2016 # inner bash expands $1 and $2 for /dev/tcp
@@ -273,6 +272,17 @@ minio_pre() { minio_collect; }
 
 minio_post() {
 	minio_collect
+	if [[ -s "$PRE_DIR/minio-local.txt" ]]; then
+		if [[ -s "$ARTIFACT_DIR/minio-pool.txt" ]]; then
+			note_review "minio pre-check used only the local server. Cannot compare pool membership."
+		fi
+	elif [[ ! -s "$PRE_DIR/minio-pool.txt" ]] || ! sort -u "$PRE_DIR/minio-pool.txt" >"$ARTIFACT_DIR/minio-pool-pre.txt"; then
+		note_block "could not read the pre-check minio pool"
+	elif [[ -s "$ARTIFACT_DIR/minio-local.txt" ]]; then
+		note_block "could not rediscover the minio pool recorded during pre-check"
+	elif [[ -s "$ARTIFACT_DIR/minio-pool.txt" ]]; then
+		compare_line_sets "minio pool" "$ARTIFACT_DIR/minio-pool-pre.txt" "$ARTIFACT_DIR/minio-pool.txt"
+	fi
 	if [[ -f "$PRE_DIR/minio-version.txt" && -f "$ARTIFACT_DIR/minio-version.txt" ]]; then
 		local pre post
 		pre="$(head -n 1 "$PRE_DIR/minio-version.txt")"
