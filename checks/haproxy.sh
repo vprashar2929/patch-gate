@@ -181,7 +181,6 @@ haproxy_health() {
 			printf 'Checking %s:%s\n' "$vip" "$port" >>"$ARTIFACT_DIR/haproxy-vip-tcp.txt"
 			if ! haproxy_vip_tcp "$vip" "$port" >>"$ARTIFACT_DIR/haproxy-vip-tcp.txt" 2>&1; then
 				note_block "VIP $vip:$port does not accept TCP connections; see haproxy-vip-tcp.txt"
-				break
 			fi
 		done <"$ports_file"
 		if [[ "$CHECK_BLOCK" -eq "$blocks" ]]; then

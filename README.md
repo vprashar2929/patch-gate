@@ -135,8 +135,8 @@ resolve includes or custom configuration paths. Configuration is validated once 
 health checks or service changes. This records the existing exception and does not
 remediate script security. Review the pre result before running prepare.
 
-VIP TCP probes run from this host, with three attempts of at most five seconds
-each and one second between attempts, stopping on the first failed port per VIP.
+This host probes every captured VIP port, even after a failure. Each port gets
+up to three attempts of at most five seconds each, with one second between attempts.
 TCP results use one combined log, and MinIO results and errors use another.
 The probes establish connection acceptance from
 this host, not client-network reachability, peer service state or unique VIP
