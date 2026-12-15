@@ -294,9 +294,15 @@ redis_pre() {
 	redis_check_persistence
 }
 
-# Check the primary that will serve writes while this host is down.
-# Before promotion use the online replica count as an upper bound.
-# After promotion (or on an existing replica) use the primary's live good count.
+redis_write_policy() {
+	local minimum lag
+	minimum="$(redis_config_value min-replicas-to-write "$@")" || return 1
+	lag="$(redis_config_value min-replicas-max-lag "$@")" || return 1
+	[[ "$minimum" =~ ^[0-9]+$ && "$lag" =~ ^[0-9]+$ ]] || return 1
+	printf '%s %s\n' "$minimum" "$lag"
+}
+
+# Check the current primary before projecting writes during maintenance.
 redis_check_writes() {
 	local role="$1" file="$2" peer="$ARTIFACT_DIR/redis-peer-replication.txt"
 	local host port minimum lag count
@@ -305,6 +311,20 @@ redis_check_writes() {
 		if [[ ! "$(redis_field connected_slaves "$file")" =~ ^[1-9][0-9]*$ ]]; then
 			note_block "redis master has no connected replica for failover"
 			return
+		fi
+		# An online replica can already exceed the current primary's lag limit.
+		if ! read -r minimum lag < <(redis_write_policy); then
+			note_block "cannot verify redis write policy on local primary. Check CONFIG GET permissions"
+			return
+		elif ((minimum > 0 && lag > 0)); then
+			count="$(redis_field min_slaves_good_slaves "$file")"
+			if [[ ! "$count" =~ ^[0-9]+$ ]] || ((count < minimum)); then
+				note_block "redis local primary write check failed (good replicas=${count:-unknown}, min-replicas-to-write=$minimum)"
+				return
+			fi
+		else
+			# Disabled policies can omit the good count. Estimate for the failover target.
+			count="$(awk '/^slave[0-9]+:.*state=online,/ {n++} END {print n+0}' "$file")"
 		fi
 		host="$(redis_online_slave "$file")"
 		if [[ -z "$host" ]] && redis_cli CLUSTER NODES >"$ARTIFACT_DIR/redis-nodes.txt" 2>"$ARTIFACT_DIR/redis-nodes.err"; then
@@ -332,7 +352,6 @@ redis_check_writes() {
 			note_block "cannot save redis failover target"
 			return
 		}
-		count="$(awk '/^slave[0-9]+:.*state=online,/ {n++} END {print n+0}' "$file")"
 	else
 		if [[ "$(redis_field role "$peer")" != master ]]; then
 			note_block "cannot confirm redis primary at $host. See redis-peer-replication.txt"
@@ -340,16 +359,21 @@ redis_check_writes() {
 		fi
 		count="$(redis_field min_slaves_good_slaves "$peer")"
 	fi
-	if ! minimum="$(redis_config_value min-replicas-to-write "${address[@]}")" ||
-		! lag="$(redis_config_value min-replicas-max-lag "${address[@]}")" ||
-		[[ ! "$minimum" =~ ^[0-9]+$ || ! "$lag" =~ ^[0-9]+$ ]]; then
+	if ! read -r minimum lag < <(redis_write_policy "${address[@]}"); then
 		note_block "cannot verify redis write policy on $host. Check CONFIG GET permissions"
 	elif ((minimum == 0 || lag == 0)); then
 		note_pass "redis $host has no minimum replica requirement for writes (min-replicas-to-write=$minimum, min-replicas-max-lag=$lag)"
 	elif [[ ! "$count" =~ ^[0-9]+$ ]]; then
 		note_block "cannot verify good replica count on redis primary $host"
-	elif ((count <= minimum)); then
-		note_block "redis $host may reject writes with this host offline (replicas before removal=$count, min-replicas-to-write=$minimum)"
+	elif ((count < minimum)); then
+		note_block "redis replica count $count is already below min-replicas-to-write=$minimum on $host"
+	elif ((count == minimum)); then
+		local risk="redis $host may reject writes with this host offline (remaining replicas=$((count - 1)), min-replicas-to-write=$minimum)"
+		if [[ "${ALLOW_REDIS_WRITE_DOWNTIME:-false}" == true ]]; then
+			note_review "$risk. Planned write downtime acknowledged"
+		else
+			note_block "$risk"
+		fi
 	else
 		note_pass "redis $host projected replicas after removal=$((count - 1)), min-replicas-to-write=$minimum"
 	fi

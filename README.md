@@ -64,12 +64,28 @@ any service changes.
 
 Redis requires a readable `/etc/redis/redis.conf` with an explicit
 `cluster-enabled yes` or `cluster-enabled no`. For Redis Cluster, `pre` and
-`prepare` check the current or prospective primary's live write policy.
-The same Redis credentials must allow `INFO replication` and `CONFIG GET`
-for `min-replicas-to-write` and `min-replicas-max-lag` on that peer.
-An unknown policy or too few replicas to maintain writes blocks maintenance.
+`prepare` check the current primary's write policy and the failover target's
+policy before promotion. The same Redis credentials must allow `INFO replication`
+and `CONFIG GET` for `min-replicas-to-write` and `min-replicas-max-lag` on both
+nodes. Redis reports how many replicas meet the current primary's lag limit.
+An unknown policy or too few qualifying replicas blocks maintenance by default.
 Replicas must report `master_link_status:up` and `master_sync_in_progress:0`.
 After failover, `prepare` waits for both and rechecks the new primary.
+
+If the maintenance plan explicitly allows Redis write interruptions, use
+`--allow-redis-write-downtime` on both a fresh `pre` and `prepare`. When the
+replica count is exactly at the required minimum, taking one offline triggers
+`REVIEW` (exit 1) instead of `BLOCK`. An existing shortfall, an unknown policy
+and other blockers still stop maintenance. Redis settings stay unchanged.
+
+```sh
+./va-check.sh pre --allow-redis-write-downtime
+# Review the findings and set PRE to this run's artifact directory.
+./va-check.sh prepare "${PRE:?Set PRE first}" --role redis --allow-redis-write-downtime
+```
+
+Pause affected writers before `prepare`, which can trigger failover. Verify
+replication and application writes after recovery before moving to the next host.
 
 Redis `pre`, `prepare` and `post` report AOF and scheduled RDB snapshot status.
 On a primary, `pre` and `prepare` also check the selected replica using
