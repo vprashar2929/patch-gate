@@ -78,6 +78,23 @@ unit_active() {
 	systemctl is-active --quiet "$1"
 }
 
+# Both Consul and native Vault can run without the other role file installed.
+check_consul_autopilot() {
+	local base="$ARTIFACT_DIR/$1-autopilot" healthy tolerance error
+	if ! timeout 30 /usr/bin/consul operator autopilot state >"$base.txt" 2>"$base.err"; then
+		error="$(head -n 1 "$base.err" 2>/dev/null || true)"
+		note_block "consul autopilot failed: ${error:-no error text}"
+		return 0
+	fi
+	healthy="$(awk '/^Healthy:/ { print $2; exit }' "$base.txt")"
+	tolerance="$(awk '/^Failure Tolerance:/ { print $3; exit }' "$base.txt")"
+	if [[ "$healthy" == "true" && "$tolerance" =~ ^[0-9]+$ && "$tolerance" -ge 1 ]]; then
+		note_pass "consul autopilot is healthy with failure tolerance $tolerance"
+	else
+		note_block "consul autopilot healthy=${healthy:-missing} failure tolerance=${tolerance:-missing}"
+	fi
+}
+
 # First executable path from a unit's ExecStart. Empty if systemd has no path.
 unit_exec_path() {
 	systemctl show "$1" -p ExecStart --value 2>/dev/null |

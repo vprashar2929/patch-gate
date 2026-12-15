@@ -308,17 +308,10 @@ vault_consul() {
 	else
 		note_block "consul raft list-peers failed: $(vault_first_err "$ARTIFACT_DIR/vault-consul-raft.err")"
 	fi
-	if timeout 30 /usr/bin/consul operator autopilot state >"$ARTIFACT_DIR/vault-consul-autopilot.txt" 2>"$ARTIFACT_DIR/vault-consul-autopilot.err"; then
-		local healthy tolerance
-		healthy="$(awk '/^Healthy:/ { print $2; exit }' "$ARTIFACT_DIR/vault-consul-autopilot.txt")"
-		tolerance="$(awk '/^Failure Tolerance:/ { print $3; exit }' "$ARTIFACT_DIR/vault-consul-autopilot.txt")"
-		if [[ "$healthy" == "true" && "$tolerance" =~ ^[0-9]+$ && "$tolerance" -ge 1 ]]; then
-			note_pass "consul autopilot is healthy with failure tolerance $tolerance"
-		else
-			note_block "consul autopilot healthy=${healthy:-missing} failure tolerance=${tolerance:-missing}"
+	if [[ ! -f "$ARTIFACT_DIR/consul-autopilot.txt" ]]; then
+		if ! declare -F check_consul_autopilot >/dev/null || ! check_consul_autopilot vault-consul; then
+			note_block "cannot run Consul Autopilot check. Copy the matching lib.sh and retry"
 		fi
-	else
-		note_block "consul autopilot failed: $(vault_first_err "$ARTIFACT_DIR/vault-consul-autopilot.err")"
 	fi
 }
 

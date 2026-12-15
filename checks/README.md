@@ -31,6 +31,13 @@ also needs `nfs.sh`.
 The other files are health checks. See the root
 [README](../README.md) for which roles move work.
 
+Consul `pre` requires healthy Autopilot status and failure tolerance of at least one.
+Kafka `pre` blocks on unavailable, under-replicated or below-minimum-ISR partitions,
+and when stopping this broker would drop a partition below its minimum ISR.
+See `kafka-at-risk.txt` for affected partitions. Confirm the Kafka client can
+describe all expected topics and their configs. Empty results from the full
+topic description block, but ACLs can hide a subset of topics.
+
 HAProxy/Keepalived derives VIP ports from captured HAProxy listeners and uses
 HTTPS/9000 for this client's MinIO health checks. Its `prepare` and `resume`
 commands take the pre artifact directory. See the root

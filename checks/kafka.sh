@@ -71,8 +71,8 @@ kafka_write_client() {
 }
 
 kafka_java() {
-	local cfg="$1"
-	shift
+	local cfg="$1" class="$2"
+	shift 2
 	local -a prefix
 	prefix=()
 	if command -v timeout >/dev/null 2>&1; then
@@ -80,7 +80,7 @@ kafka_java() {
 	fi
 	"${prefix[@]}" sudo /usr/bin/java -cp '/opt/kafka/libs/*' \
 		-Dlog4j.configuration=file:/opt/kafka/config/tools-log4j.properties \
-		org.apache.kafka.tools.MetadataQuorumCommand \
+		"org.apache.kafka.tools.$class" \
 		--bootstrap-server "$KAFKA_BOOTSTRAP" \
 		--command-config "$cfg" \
 		"$@"
@@ -254,6 +254,52 @@ kafka_compare_offsets() {
 	fi
 }
 
+kafka_check_partitions() {
+	local cfg="$1" node
+	node="$(kafka_prop node.id)"
+	# Empty filtered output is meaningful only if the client can see partitions.
+	if ! kafka_java "$cfg" TopicCommand --describe >"$ARTIFACT_DIR/kafka-partitions.txt" 2>"$ARTIFACT_DIR/kafka-partitions.err"; then
+		note_block "kafka topic description failed. See kafka-partitions.err"
+		return 0
+	fi
+	if ! grep -Eq '[[:space:]]Partition:[[:space:]]+[0-9]+' "$ARTIFACT_DIR/kafka-partitions.txt"; then
+		note_block "no kafka partitions visible. Check topic permissions"
+		return 0
+	fi
+
+	# TopicCommand returns a partition if it matches any of these filters.
+	if ! kafka_java "$cfg" TopicCommand --describe \
+		--unavailable-partitions --under-replicated-partitions --under-min-isr-partitions \
+		>"$ARTIFACT_DIR/kafka-unhealthy.txt" 2>"$ARTIFACT_DIR/kafka-unhealthy.err"; then
+		note_block "kafka partition health query failed. See kafka-unhealthy.err"
+	elif [[ -s "$ARTIFACT_DIR/kafka-unhealthy.txt" ]]; then
+		note_block "kafka partitions unavailable, under-replicated or below minimum ISR. See kafka-unhealthy.txt"
+	else
+		note_pass "visible kafka partitions are available, fully replicated and meet minimum ISR"
+	fi
+
+	# Kafka applies the effective topic minimum. This includes a sole replica at ISR 1.
+	if ! kafka_java "$cfg" TopicCommand --describe --at-min-isr-partitions \
+		>"$ARTIFACT_DIR/kafka-at-min-isr.txt" 2>"$ARTIFACT_DIR/kafka-at-min-isr.err"; then
+		note_block "kafka minimum ISR query failed. See kafka-at-min-isr.err"
+		return 0
+	fi
+	if ! awk -v node="$node" '
+		NF {
+			isr = ""
+			for (i = 1; i < NF; i++) if ($i == "Isr:") isr = $(i+1)
+			if (isr !~ /^[0-9]+(,[0-9]+)*$/) exit 1
+			if (index("," isr ",", "," node ",")) print
+		}
+	' "$ARTIFACT_DIR/kafka-at-min-isr.txt" >"$ARTIFACT_DIR/kafka-at-risk.txt"; then
+		note_block "cannot read kafka in-sync replicas. See kafka-at-min-isr.txt"
+	elif [[ -s "$ARTIFACT_DIR/kafka-at-risk.txt" ]]; then
+		note_block "stopping kafka broker $node would leave partitions below minimum ISR. See kafka-at-risk.txt"
+	else
+		note_pass "no partition at minimum ISR depends on kafka broker $node"
+	fi
+}
+
 kafka_collect_quorum() {
 	local cfg rc
 	cfg="$(mktemp "$HOME/kafka-quorum.XXXXXX")"
@@ -265,7 +311,7 @@ kafka_collect_quorum() {
 		return 1
 	fi
 	info "quorum describe --status against $KAFKA_BOOTSTRAP"
-	if kafka_java "$cfg" describe --status >"$ARTIFACT_DIR/kafka-quorum-status.txt" 2>"$ARTIFACT_DIR/kafka-quorum-status.err"; then
+	if kafka_java "$cfg" MetadataQuorumCommand describe --status >"$ARTIFACT_DIR/kafka-quorum-status.txt" 2>"$ARTIFACT_DIR/kafka-quorum-status.err"; then
 		note_pass "kafka quorum status command succeeded"
 	else
 		rc=$?
@@ -275,11 +321,14 @@ kafka_collect_quorum() {
 	fi
 	kafka_parse_quorum "$ARTIFACT_DIR/kafka-quorum-status.txt"
 	kafka_judge_status || true
-	if kafka_java "$cfg" describe --replication >"$ARTIFACT_DIR/kafka-quorum-replication.txt" 2>"$ARTIFACT_DIR/kafka-quorum-replication.err"; then
+	if kafka_java "$cfg" MetadataQuorumCommand describe --replication >"$ARTIFACT_DIR/kafka-quorum-replication.txt" 2>"$ARTIFACT_DIR/kafka-quorum-replication.err"; then
 		note_pass "kafka replication description succeeded"
 		kafka_judge_replication "$ARTIFACT_DIR/kafka-quorum-replication.txt" || true
 	else
 		note_block "kafka replication description failed"
+	fi
+	if [[ "$VA_PHASE" == pre ]]; then
+		kafka_check_partitions "$cfg"
 	fi
 	rm -f "$cfg"
 }
