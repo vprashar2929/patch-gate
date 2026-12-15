@@ -147,40 +147,86 @@ redis_reply_line() {
 
 redis_field() {
 	local key="$1" file="$2"
-	awk -F: -v k="$key" '$1 == k { gsub(/\r/, "", $2); print $2; exit }' "$file"
+	awk -F: -v k="$key" 'NF == 2 && $1 == k { gsub(/\r/, "", $2); print $2; exit }' "$file"
 }
 
-redis_check_recovery() {
-	local file="$1" role link sync
+# Redis 6 returns a key and a value on separate lines. An empty save
+# schedule is valid. An ACL error can also come back with exit status 0.
+redis_config_value() {
+	local key="$1" name value
+	shift
+	REDIS_CLI_TIMEOUT=10 redis_cli "$@" --raw CONFIG GET "$key" 2>>"$ARTIFACT_DIR/redis-cluster.err" | {
+		read -r name && [[ "$name" == "$key" ]] && read -r value && printf '%s\n' "$value"
+	}
+}
+
+redis_check_persistence() {
+	local file="$ARTIFACT_DIR/redis-persistence.txt" label="redis" aof write rewrite save status
+	if (($#)); then
+		label="redis failover target $1"
+		file="$ARTIFACT_DIR/redis-peer-persistence.txt"
+		set -- -h "$1"
+	fi
+	if ! REDIS_CLI_TIMEOUT=10 redis_cli "$@" INFO persistence >"$file" 2>>"$ARTIFACT_DIR/redis-cluster.err" ||
+		[[ "$(redis_field loading "$file")" != 0 ]]; then
+		note_block "$label is loading or INFO persistence is unavailable. See ${file##*/}"
+		return
+	fi
+	aof="$(redis_field aof_enabled "$file")"
+	if [[ "$aof" == 1 ]]; then
+		write="$(redis_field aof_last_write_status "$file")"
+		rewrite="$(redis_field aof_last_bgrewrite_status "$file")"
+		if [[ "$write" == ok && "$rewrite" == ok ]]; then
+			note_pass "$label AOF enabled, write and rewrite status OK"
+		else
+			note_block "$label AOF enabled, last write=${write:-unknown}, rewrite=${rewrite:-unknown}"
+		fi
+	elif [[ "$aof" == 0 ]]; then
+		if [[ "$VA_PHASE" == post && -r "$PRE_DIR/redis-persistence.txt" &&
+			"$(redis_field aof_enabled "$PRE_DIR/redis-persistence.txt")" == 1 ]]; then
+			note_review "redis AOF was enabled during pre and is now disabled"
+		else
+			info "$label AOF disabled"
+		fi
+	else
+		note_review "$label AOF state unknown. See ${file##*/}"
+	fi
+	if ! save="$(redis_config_value save "$@")"; then
+		note_review "$label cannot read CONFIG GET save. Verify the RDB schedule"
+	elif [[ -n "$save" ]]; then
+		status="$(redis_field rdb_last_bgsave_status "$file")"
+		if [[ "$status" == ok ]]; then
+			note_pass "$label automatic RDB snapshots enabled, last background save status OK"
+		else
+			note_block "$label automatic RDB snapshots enabled, last background save status=${status:-unknown}"
+		fi
+	elif [[ "$aof" == 0 ]]; then
+		note_review "$label AOF and automatic RDB snapshots are disabled. Verify recovery coverage"
+	else
+		info "$label automatic RDB snapshots disabled"
+	fi
+	if grep -Eq '^(rdb_bgsave_in_progress|aof_rewrite_in_progress):1' "$file"; then
+		note_review "$label background save or AOF rewrite in progress. Recheck before reboot"
+	fi
+}
+
+redis_replica_ready() {
+	local file="$1" label="${2:-}" role link sync
 	role="$(redis_field role "$file")"
-	case "$role" in
-	slave)
-		if [[ "$VA_PHASE" == post ]]; then
-			info "redis role: REPLICA (slave)"
-		fi
-		link="$(redis_field master_link_status "$file")"
-		sync="$(redis_field master_sync_in_progress "$file")"
-		if [[ "$link" == up && "$sync" == 0 ]]; then
-			note_pass "redis replica link is up and initial sync is complete"
-		else
-			note_block "redis replica master_link_status=${link:-missing}, master_sync_in_progress=${sync:-missing}"
-		fi
-		;;
-	master)
-		if [[ "$VA_PHASE" == post ]]; then
-			note_pass "redis role: MASTER"
-		else
-			note_pass "redis is a master"
-		fi
-		;;
-	*) note_block "redis role is ${role:-missing}" ;;
-	esac
+	link="$(redis_field master_link_status "$file")"
+	sync="$(redis_field master_sync_in_progress "$file")"
+	[[ "$role" == slave && "$link" == up && "$sync" == 0 ]] && return 0
+	# Keep the failover poll quiet while the former master reconnects.
+	if [[ -n "$label" ]]; then
+		note_block "redis $label role=${role:-missing}, master_link_status=${link:-missing}, master_sync_in_progress=${sync:-missing}"
+	fi
+	return 1
 }
 
 redis_judge() {
-	local info="$ARTIFACT_DIR/redis-cluster.txt"
+	local info="$ARTIFACT_DIR/redis-cluster.txt" blocks="$CHECK_BLOCK"
 	local state slots_ok slots_fail slots_pfail known size
-	if ! redis_cli CLUSTER INFO >"$info" 2>"$ARTIFACT_DIR/redis-cluster.err"; then
+	if ! redis_cli CLUSTER INFO >"$info" 2>>"$ARTIFACT_DIR/redis-cluster.err"; then
 		local why
 		why="$(head -n 1 "$ARTIFACT_DIR/redis-cluster.err" 2>/dev/null || true)"
 		note_block "redis CLUSTER INFO failed${why:+: $why}"
@@ -207,22 +253,30 @@ redis_judge() {
 	else
 		note_block "redis CLUSTER INFO has missing or invalid membership counts"
 	fi
-	local replication="$ARTIFACT_DIR/redis-replication.txt" rc=0
-	redis_cli INFO replication >"$replication" 2>>"$ARTIFACT_DIR/redis-cluster.err" || rc=$?
-	if [[ "$VA_PHASE" == post || "$VA_PHASE" == resume ]]; then
-		if [[ "$rc" -ne 0 ]]; then
-			note_block "redis INFO replication failed. See redis-cluster.err"
-		else
-			redis_check_recovery "$replication"
+	local replication="$ARTIFACT_DIR/redis-replication.txt" role
+	if ! redis_cli INFO replication >"$replication" 2>>"$ARTIFACT_DIR/redis-cluster.err"; then
+		note_block "redis INFO replication failed. See redis-cluster.err"
+		return
+	fi
+	role="$(redis_field role "$replication")"
+	case "$role" in
+	slave)
+		info "redis role: REPLICA (slave)"
+		if redis_replica_ready "$replication" "local replica"; then
+			note_pass "redis replica link is up and initial sync is complete"
 		fi
-	elif [[ "$rc" -ne 0 ]]; then
-		note_review "redis INFO replication failed"
-	elif [[ "$VA_PHASE" == pre ]]; then
-		case "$(redis_field role "$replication")" in
-		master) info "redis role: MASTER" ;;
-		slave) info "redis role: REPLICA (slave)" ;;
-		*) info "redis role: UNKNOWN" ;;
-		esac
+		;;
+	master)
+		if [[ "$VA_PHASE" == post || "$VA_PHASE" == resume ]]; then
+			note_pass "redis role: MASTER"
+		else
+			info "redis role: MASTER"
+		fi
+		;;
+	*) note_block "redis role is ${role:-missing}" ;;
+	esac
+	if [[ "$VA_PHASE" == pre || "$VA_PHASE" == prepare ]] && ((CHECK_BLOCK == blocks)); then
+		redis_check_writes "$role" "$replication"
 	fi
 }
 
@@ -237,11 +291,72 @@ redis_pre() {
 	fi
 	redis_ask_password || return 0
 	redis_judge
+	redis_check_persistence
+}
+
+# Check the primary that will serve writes while this host is down.
+# Before promotion use the online replica count as an upper bound.
+# After promotion (or on an existing replica) use the primary's live good count.
+redis_check_writes() {
+	local role="$1" file="$2" peer="$ARTIFACT_DIR/redis-peer-replication.txt"
+	local host port minimum lag count
+	local -a address
+	if [[ "$role" == master ]]; then
+		if [[ ! "$(redis_field connected_slaves "$file")" =~ ^[1-9][0-9]*$ ]]; then
+			note_block "redis master has no connected replica for failover"
+			return
+		fi
+		host="$(redis_online_slave "$file")"
+		if [[ -z "$host" ]] && redis_cli CLUSTER NODES >"$ARTIFACT_DIR/redis-nodes.txt" 2>"$ARTIFACT_DIR/redis-nodes.err"; then
+			host="$(redis_my_replica "$ARTIFACT_DIR/redis-nodes.txt")"
+		fi
+		address=(-h "$host")
+	else
+		host="$(redis_field master_host "$file")"
+		port="$(redis_field master_port "$file")"
+		if [[ ! "$port" =~ ^[1-9][0-9]*$ ]]; then
+			note_block "cannot determine redis primary port from INFO replication"
+			return
+		fi
+		address=(-h "$host" -p "$port")
+	fi
+	if [[ ! "$host" =~ ^[0-9A-Za-z._-]+$ ]] ||
+		! REDIS_CLI_TIMEOUT=10 redis_cli "${address[@]}" INFO replication >"$peer" 2>>"$ARTIFACT_DIR/redis-cluster.err"; then
+		note_block "cannot check redis peer ${host:-unknown} before maintenance. See redis-cluster.err"
+		return
+	fi
+	if [[ "$role" == master ]]; then
+		redis_replica_ready "$peer" "failover target $host" || return 0
+		redis_check_persistence "$host"
+		printf '%s\n' "$host" >"$ARTIFACT_DIR/redis-failover-target.txt" || {
+			note_block "cannot save redis failover target"
+			return
+		}
+		count="$(awk '/^slave[0-9]+:.*state=online,/ {n++} END {print n+0}' "$file")"
+	else
+		if [[ "$(redis_field role "$peer")" != master ]]; then
+			note_block "cannot confirm redis primary at $host. See redis-peer-replication.txt"
+			return
+		fi
+		count="$(redis_field min_slaves_good_slaves "$peer")"
+	fi
+	if ! minimum="$(redis_config_value min-replicas-to-write "${address[@]}")" ||
+		! lag="$(redis_config_value min-replicas-max-lag "${address[@]}")" ||
+		[[ ! "$minimum" =~ ^[0-9]+$ || ! "$lag" =~ ^[0-9]+$ ]]; then
+		note_block "cannot verify redis write policy on $host. Check CONFIG GET permissions"
+	elif ((minimum == 0 || lag == 0)); then
+		note_pass "redis $host has no minimum replica requirement for writes (min-replicas-to-write=$minimum, min-replicas-max-lag=$lag)"
+	elif [[ ! "$count" =~ ^[0-9]+$ ]]; then
+		note_block "cannot verify good replica count on redis primary $host"
+	elif ((count <= minimum)); then
+		note_block "redis $host may reject writes with this host offline (replicas before removal=$count, min-replicas-to-write=$minimum)"
+	else
+		note_pass "redis $host projected replicas after removal=$((count - 1)), min-replicas-to-write=$minimum"
+	fi
 }
 
 # CLUSTER FAILOVER is sent to a replica of this master, without TAKEOVER.
-# Redis rejects the command on the master. The patched node is left as a replica.
-# resume does not promote it again.
+# The patched node is left as a replica. resume does not promote it again.
 redis_prepare() {
 	redis_load_config || return 0
 	if [[ "$REDIS_CLUSTER" == no ]]; then
@@ -249,49 +364,18 @@ redis_prepare() {
 		return 0
 	fi
 	redis_ask_password || return 0
-	local role slaves state tries why replica reply
-	if ! redis_cli INFO replication >"$ARTIFACT_DIR/redis-replication.txt" 2>"$ARTIFACT_DIR/redis-cluster.err"; then
-		why="$(head -n 1 "$ARTIFACT_DIR/redis-cluster.err" 2>/dev/null || true)"
-		note_block "redis INFO replication failed${why:+: $why}"
-		return 0
-	fi
-	role="$(redis_field role "$ARTIFACT_DIR/redis-replication.txt")"
-	if [[ "$role" == "slave" ]]; then
+	redis_check_persistence
+	redis_judge
+	((CHECK_BLOCK == 0)) || return 0
+	local tries why replica reply replication="$ARTIFACT_DIR/redis-replication.txt"
+	if [[ "$(redis_field role "$replication")" == slave ]]; then
 		note_pass "redis is already a replica. Failover was not run."
 		return 0
 	fi
-	if [[ "$role" != "master" ]]; then
-		note_block "redis role is ${role:-missing}"
+	replica="$(cat "$ARTIFACT_DIR/redis-failover-target.txt")" || {
+		note_block "cannot read redis failover target"
 		return 0
-	fi
-	slaves="$(redis_field connected_slaves "$ARTIFACT_DIR/redis-replication.txt")"
-	if [[ "${slaves:-0}" -lt 1 ]]; then
-		note_block "redis master has no connected replica. Failover was not run."
-		return 0
-	fi
-	if ! redis_cli CLUSTER INFO >"$ARTIFACT_DIR/redis-cluster.txt" 2>>"$ARTIFACT_DIR/redis-cluster.err"; then
-		note_block "redis CLUSTER INFO failed before failover"
-		return 0
-	fi
-	state="$(redis_field cluster_state "$ARTIFACT_DIR/redis-cluster.txt")"
-	if [[ "$state" != "ok" ]]; then
-		note_block "redis cluster_state is ${state:-missing}. Failover was not run."
-		return 0
-	fi
-	replica="$(redis_online_slave "$ARTIFACT_DIR/redis-replication.txt")"
-	if [[ -z "$replica" ]]; then
-		if ! redis_cli CLUSTER NODES >"$ARTIFACT_DIR/redis-nodes.txt" 2>"$ARTIFACT_DIR/redis-nodes.err"; then
-			why="$(redis_reply_line "$ARTIFACT_DIR/redis-nodes.err")"
-			note_block "redis CLUSTER NODES failed${why:+: $why}"
-			return 0
-		fi
-		replica="$(redis_my_replica "$ARTIFACT_DIR/redis-nodes.txt")"
-	fi
-	if [[ -z "$replica" ]]; then
-		note_block "redis master has no connected replica address"
-		return 0
-	fi
-	printf '%s\n' "$replica" >"$ARTIFACT_DIR/redis-failover-target.txt"
+	}
 	info "redis CLUSTER FAILOVER sent to replica $replica"
 	if ! REDIS_CLI_TIMEOUT=30 redis_cli -h "$replica" CLUSTER FAILOVER \
 		>"$ARTIFACT_DIR/redis-failover.txt" 2>"$ARTIFACT_DIR/redis-failover.err"; then
@@ -310,16 +394,16 @@ redis_prepare() {
 	while [[ "$tries" -lt 30 ]]; do
 		tries=$((tries + 1))
 		sleep 2
-		redis_cli INFO replication >"$ARTIFACT_DIR/redis-replication.txt" 2>>"$ARTIFACT_DIR/redis-cluster.err" || true
-		role="$(redis_field role "$ARTIFACT_DIR/redis-replication.txt")"
-		[[ "$role" == "slave" ]] && break
+		if redis_cli INFO replication >"$replication" 2>>"$ARTIFACT_DIR/redis-cluster.err" &&
+			redis_replica_ready "$replication"; then
+			redis_judge
+			if [[ "$(redis_field role "$replication")" != slave ]]; then
+				note_block "redis did not remain a replica after CLUSTER FAILOVER"
+			fi
+			return 0
+		fi
 	done
-	if [[ "$role" != "slave" ]]; then
-		note_block "redis is still ${role:-missing} after CLUSTER FAILOVER"
-		return 0
-	fi
-	note_pass "redis is now a replica"
-	redis_judge
+	note_block "redis did not become a connected, synchronized replica after CLUSTER FAILOVER"
 }
 
 redis_resume() {

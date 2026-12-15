@@ -60,10 +60,23 @@ rules.
 | Kafka, Consul, Vault, MinIO, Elasticsearch, Kong, NFS, nginx, Nexus, monitor, runners | Health checks only | | |
 
 Explicitly requesting an unknown role or an unsupported action blocks before
-any service changes. Redis requires a readable `/etc/redis/redis.conf` with
-an explicit `cluster-enabled yes` or `cluster-enabled no`. During `post` and
-`resume`, a Redis replica must report `master_link_status:up` and
-`master_sync_in_progress:0`. Missing replication data blocks recovery checks.
+any service changes.
+
+Redis requires a readable `/etc/redis/redis.conf` with an explicit
+`cluster-enabled yes` or `cluster-enabled no`. For Redis Cluster, `pre` and
+`prepare` check the current or prospective primary's live write policy.
+The same Redis credentials must allow `INFO replication` and `CONFIG GET`
+for `min-replicas-to-write` and `min-replicas-max-lag` on that peer.
+An unknown policy or too few replicas to maintain writes blocks maintenance.
+Replicas must report `master_link_status:up` and `master_sync_in_progress:0`.
+After failover, `prepare` waits for both and rechecks the new primary.
+
+Redis `pre`, `prepare` and `post` report AOF and scheduled RDB snapshot status.
+On a primary, `pre` and `prepare` also check the selected replica using
+`INFO persistence` and `CONFIG GET save`. A persistence failure blocks failover.
+Disabled persistence or an unreadable snapshot schedule needs review.
+`post` also flags AOF being turned off since `pre`, even if RDB snapshots
+remain enabled. Verify off-host backups separately.
 
 Kubernetes `prepare` and `resume` require `--node` and run from a master.
 Giving `--node` selects only Kubernetes. For `prepare --node`, exit 0 confirms
