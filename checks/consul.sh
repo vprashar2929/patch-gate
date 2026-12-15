@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Consul server checks. Three voters in dc-1. Clients such as Vault do not match.
 # Run /usr/bin/consul as the login user. sudo env_reset drops CONSUL_HTTP_ADDR,
-# the CA, and the ACL token, and both API queries then fail.
+# the CA, and the ACL token, and the API queries then fail.
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 	root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,6 +37,11 @@ consul_collect() {
 		fi
 	else
 		note_block "consul raft list-peers failed: $(consul_err "$ARTIFACT_DIR/consul-raft.err")"
+	fi
+	if [[ "$VA_PHASE" == pre ]]; then
+		if ! declare -F check_consul_autopilot >/dev/null || ! check_consul_autopilot consul; then
+			note_block "cannot run Consul Autopilot check. Copy the matching lib.sh and retry"
+		fi
 	fi
 }
 
