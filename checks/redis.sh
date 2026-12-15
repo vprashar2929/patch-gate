@@ -368,11 +368,13 @@ redis_check_writes() {
 	elif ((count < minimum)); then
 		note_block "redis replica count $count is already below min-replicas-to-write=$minimum on $host"
 	elif ((count == minimum)); then
-		local risk="redis $host may reject writes with this host offline (remaining replicas=$((count - 1)), min-replicas-to-write=$minimum)"
-		if [[ "${ALLOW_REDIS_WRITE_DOWNTIME:-false}" == true ]]; then
+		local risk="redis $host may reject writes for this shard during maintenance (remaining replicas=$((count - 1)), min-replicas-to-write=$minimum)"
+		if [[ "$VA_PHASE" == pre ]]; then
+			note_review "$risk. Confirm write downtime is approved before prepare"
+		elif [[ "${ALLOW_REDIS_WRITE_DOWNTIME:-false}" == true ]]; then
 			note_review "$risk. Planned write downtime acknowledged"
 		else
-			note_block "$risk"
+			note_block "$risk. Use --allow-redis-write-downtime only for approved downtime"
 		fi
 	else
 		note_pass "redis $host projected replicas after removal=$((count - 1)), min-replicas-to-write=$minimum"

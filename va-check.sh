@@ -38,7 +38,7 @@ cmd_help() {
 	scr="$(basename "$0")"
 	cat <<EOF
 Usage:
-  $scr pre [--role NAME] [--allow-redis-write-downtime]
+  $scr pre [--role NAME]
   $scr prepare [pre-artifact-directory] [--role NAME] [--node NODE]
                [--allow-redis-write-downtime]
   $scr backup [--role NAME]
@@ -81,8 +81,8 @@ Options:
   --node NODE     required for Kubernetes prepare and resume. Selects only k8s.
                   Run this on a master.
   --allow-redis-write-downtime
-                  For an approved Redis write interruption, report a projected
-                  replica shortfall as REVIEW. Specify on both pre and prepare.
+                  For prepare only. Acknowledge an approved Redis write
+                  interruption. Existing replica shortages still block.
   --help          show this help
 
 Examples:
@@ -399,7 +399,7 @@ main() {
 		ONLY_ROLES=k8s
 	fi
 	if $ALLOW_REDIS_WRITE_DOWNTIME; then
-		[[ "$cmd" == pre || "$cmd" == prepare ]] || die "--allow-redis-write-downtime is only valid for pre and prepare"
+		[[ "$cmd" == prepare ]] || die "--allow-redis-write-downtime is only valid for prepare"
 		want_role redis || die "--allow-redis-write-downtime requires the redis role"
 	fi
 	[[ "${#REMAINING[@]}" -le 1 ]] || die "too many arguments for $cmd"

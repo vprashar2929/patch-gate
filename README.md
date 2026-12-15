@@ -68,18 +68,19 @@ Redis requires a readable `/etc/redis/redis.conf` with an explicit
 policy before promotion. The same Redis credentials must allow `INFO replication`
 and `CONFIG GET` for `min-replicas-to-write` and `min-replicas-max-lag` on both
 nodes. Redis reports how many replicas meet the current primary's lag limit.
-An unknown policy or too few qualifying replicas blocks maintenance by default.
+Both commands block if the write policy is unknown or the primary already
+lacks enough qualifying replicas.
 Replicas must report `master_link_status:up` and `master_sync_in_progress:0`.
 After failover, `prepare` waits for both and rechecks the new primary.
 
-If the maintenance plan explicitly allows Redis write interruptions, use
-`--allow-redis-write-downtime` on both a fresh `pre` and `prepare`. When the
-replica count is exactly at the required minimum, taking one offline triggers
-`REVIEW` (exit 1) instead of `BLOCK`. An existing shortfall, an unknown policy
-and other blockers still stop maintenance. Redis settings stay unchanged.
+The cluster can retain failover quorum while one shard rejects writes.
+If taking this host offline would leave the shard below its replica minimum,
+`pre` reports `REVIEW` (exit 1). For that finding, `prepare` blocks unless
+you supply `--allow-redis-write-downtime`. Use it only for an approved write
+interruption. The finding remains a `REVIEW` and Redis settings stay unchanged.
 
 ```sh
-./va-check.sh pre --allow-redis-write-downtime
+./va-check.sh pre
 # Review the findings and set PRE to this run's artifact directory.
 ./va-check.sh prepare "${PRE:?Set PRE first}" --role redis --allow-redis-write-downtime
 ```
