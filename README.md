@@ -60,10 +60,40 @@ rules.
 | Kafka, Consul, Vault, MinIO, Elasticsearch, Kong, NFS, nginx, Nexus, monitor, runners | Health checks only | | |
 
 Explicitly requesting an unknown role or an unsupported action blocks before
-any service changes. Redis requires a readable `/etc/redis/redis.conf` with
-an explicit `cluster-enabled yes` or `cluster-enabled no`. During `post` and
-`resume`, a Redis replica must report `master_link_status:up` and
-`master_sync_in_progress:0`. Missing replication data blocks recovery checks.
+any service changes.
+
+Redis requires a readable `/etc/redis/redis.conf` with an explicit
+`cluster-enabled yes` or `cluster-enabled no`. For Redis Cluster, `pre` and
+`prepare` check the current primary's write policy and the failover target's
+policy before promotion. The same Redis credentials must allow `INFO replication`
+and `CONFIG GET` for `min-replicas-to-write` and `min-replicas-max-lag` on both
+nodes. Redis reports how many replicas meet the current primary's lag limit.
+Both commands block if the write policy is unknown or the primary already
+lacks enough qualifying replicas.
+Replicas must report `master_link_status:up` and `master_sync_in_progress:0`.
+After failover, `prepare` waits for both and rechecks the new primary.
+
+The cluster can retain failover quorum while one shard rejects writes.
+If taking this host offline would leave the shard below its replica minimum,
+`pre` reports `REVIEW` (exit 1). For that finding, `prepare` blocks unless
+you supply `--allow-redis-write-downtime`. Use it only for an approved write
+interruption. The finding remains a `REVIEW` and Redis settings stay unchanged.
+
+```sh
+./va-check.sh pre
+# Review the findings and set PRE to this run's artifact directory.
+./va-check.sh prepare "${PRE:?Set PRE first}" --role redis --allow-redis-write-downtime
+```
+
+Pause affected writers before `prepare`, which can trigger failover. Verify
+replication and application writes after recovery before moving to the next host.
+
+Redis `pre`, `prepare` and `post` report AOF and scheduled RDB snapshot status.
+On a primary, `pre` and `prepare` also check the selected replica using
+`INFO persistence` and `CONFIG GET save`. A persistence failure blocks failover.
+Disabled persistence or an unreadable snapshot schedule needs review.
+`post` also flags AOF being turned off since `pre`, even if RDB snapshots
+remain enabled. Verify off-host backups separately.
 
 Kubernetes `prepare` and `resume` require `--node` and run from a master.
 Giving `--node` selects only Kubernetes. For `prepare --node`, exit 0 confirms

@@ -23,6 +23,7 @@ source "$ROOT/lib.sh" || exit 2
 source "$ROOT/checks/host.sh" || exit 2
 
 SHOW_USAGE=false
+ALLOW_REDIS_WRITE_DOWNTIME=false
 ONLY_ROLES=""
 TARGET_NODE=""
 VA_ROOT="${VA_ROOT:-$HOME/patch-gate}"
@@ -39,6 +40,7 @@ cmd_help() {
 Usage:
   $scr pre [--role NAME]
   $scr prepare [pre-artifact-directory] [--role NAME] [--node NODE]
+               [--allow-redis-write-downtime]
   $scr backup [--role NAME]
   $scr post <pre-artifact-directory> [--role NAME]
   $scr resume [pre-artifact-directory] [--role NAME] [--node NODE]
@@ -78,6 +80,9 @@ Options:
                   (repeat the flag for a second role)
   --node NODE     required for Kubernetes prepare and resume. Selects only k8s.
                   Run this on a master.
+  --allow-redis-write-downtime
+                  For prepare only. Acknowledge an approved Redis write
+                  interruption. Existing replica shortages still block.
   --help          show this help
 
 Examples:
@@ -107,6 +112,10 @@ parse_args() {
 		case "$1" in
 		-h | --help)
 			SHOW_USAGE=true
+			shift
+			;;
+		--allow-redis-write-downtime)
+			ALLOW_REDIS_WRITE_DOWNTIME=true
 			shift
 			;;
 		--role)
@@ -388,6 +397,10 @@ main() {
 		[[ -z "$ONLY_ROLES" || "$ONLY_ROLES" == k8s ]] || die "--node selects only the k8s role"
 		[[ -f "$ROOT/checks/k8s.sh" ]] || die "--node requires checks/k8s.sh"
 		ONLY_ROLES=k8s
+	fi
+	if $ALLOW_REDIS_WRITE_DOWNTIME; then
+		[[ "$cmd" == prepare ]] || die "--allow-redis-write-downtime is only valid for prepare"
+		want_role redis || die "--allow-redis-write-downtime requires the redis role"
 	fi
 	[[ "${#REMAINING[@]}" -le 1 ]] || die "too many arguments for $cmd"
 	if [[ "$cmd" == pre || "$cmd" == backup ]]; then
