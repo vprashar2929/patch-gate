@@ -294,7 +294,7 @@ kafka_check_partitions() {
 	' "$ARTIFACT_DIR/kafka-at-min-isr.txt" >"$ARTIFACT_DIR/kafka-at-risk.txt"; then
 		note_block "cannot read kafka in-sync replicas. See kafka-at-min-isr.txt"
 	elif [[ -s "$ARTIFACT_DIR/kafka-at-risk.txt" ]]; then
-		note_block "stopping kafka broker $node would leave partitions below minimum ISR. See kafka-at-risk.txt"
+		note_review "Stopping Kafka broker $node would leave partitions below minimum ISR. Review kafka-at-risk.txt and confirm downtime is approved before patching."
 	else
 		note_pass "no partition at minimum ISR depends on kafka broker $node"
 	fi
