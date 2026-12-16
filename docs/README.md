@@ -50,6 +50,11 @@ Use credentials that can read `INFO replication`, `INFO persistence` and
 On a primary, `prepare` promotes a replica and waits for the old primary to
 synchronize. It skips failover on a replica.
 
+`post` checks that the primary meets its current minimum for healthy replicas.
+On a replica, it needs permission to run `CLUSTER NODES` locally and matches
+this node's advertised address and port to an online replica on the primary.
+On a primary, it requires at least one online replica.
+
 After `post`, run `./va-check.sh resume "$PRE" --role redis`. It checks health without failing back.
 Verify replication and application writes.
 

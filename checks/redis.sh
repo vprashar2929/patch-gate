@@ -102,16 +102,17 @@ redis_cli() {
 	fi
 }
 
-# Online replica address from INFO replication: slave0:ip=<address>,port=6379,state=online
+# Return the first online replica, optionally matching a specific host:port.
 redis_online_slave() {
-	awk -F'[:,=]' '
+	awk -F'[:,=]' -v expected="${2:-}" '
 		$1 ~ /^slave[0-9]+$/ {
-			ip = ""
-			state = ""
+			ip = port = state = ""
 			for (i = 1; i <= NF; i++) {
 				if ($i == "ip") ip = $(i + 1)
+				if ($i == "port") port = $(i + 1)
 				if ($i == "state") state = $(i + 1)
 			}
+			if (expected != "" && expected != (ip ":" port)) next
 			if (state == "online" && ip ~ /^[0-9A-Za-z._-]+$/) {
 				print ip
 				exit
@@ -275,7 +276,7 @@ redis_judge() {
 		;;
 	*) note_block "redis role is ${role:-missing}" ;;
 	esac
-	if [[ "$VA_PHASE" == pre || "$VA_PHASE" == prepare ]] && ((CHECK_BLOCK == blocks)); then
+	if [[ "$VA_PHASE" == pre || "$VA_PHASE" == prepare || "$VA_PHASE" == post ]] && ((CHECK_BLOCK == blocks)); then
 		redis_check_writes "$role" "$replication"
 	fi
 }
@@ -302,14 +303,14 @@ redis_write_policy() {
 	printf '%s %s\n' "$minimum" "$lag"
 }
 
-# Check the current primary before projecting writes during maintenance.
+# Only pre and prepare project the loss of a replica. Post checks the live pair.
 redis_check_writes() {
 	local role="$1" file="$2" peer="$ARTIFACT_DIR/redis-peer-replication.txt"
 	local host port minimum lag count
 	local -a address
 	if [[ "$role" == master ]]; then
 		if [[ ! "$(redis_field connected_slaves "$file")" =~ ^[1-9][0-9]*$ ]]; then
-			note_block "redis master has no connected replica for failover"
+			note_block "redis master has no connected replica"
 			return
 		fi
 		# An online replica can already exceed the current primary's lag limit.
@@ -327,6 +328,14 @@ redis_check_writes() {
 			count="$(awk '/^slave[0-9]+:.*state=online,/ {n++} END {print n+0}' "$file")"
 		fi
 		host="$(redis_online_slave "$file")"
+		if [[ "$VA_PHASE" == post ]]; then
+			if [[ -n "$host" ]]; then
+				note_pass "redis local primary has an online replica ($host) and meets its write policy"
+			else
+				note_block "redis local primary has no online replica"
+			fi
+			return
+		fi
 		if [[ -z "$host" ]] && redis_cli CLUSTER NODES >"$ARTIFACT_DIR/redis-nodes.txt" 2>"$ARTIFACT_DIR/redis-nodes.err"; then
 			host="$(redis_my_replica "$ARTIFACT_DIR/redis-nodes.txt")"
 		fi
@@ -342,7 +351,7 @@ redis_check_writes() {
 	fi
 	if [[ ! "$host" =~ ^[0-9A-Za-z._-]+$ ]] ||
 		! REDIS_CLI_TIMEOUT=10 redis_cli "${address[@]}" INFO replication >"$peer" 2>>"$ARTIFACT_DIR/redis-cluster.err"; then
-		note_block "cannot check redis peer ${host:-unknown} before maintenance. See redis-cluster.err"
+		note_block "cannot check redis peer ${host:-unknown}. See redis-cluster.err"
 		return
 	fi
 	if [[ "$role" == master ]]; then
@@ -357,6 +366,19 @@ redis_check_writes() {
 			note_block "cannot confirm redis primary at $host. See redis-peer-replication.txt"
 			return
 		fi
+		if [[ "$VA_PHASE" == post ]]; then
+			local endpoint
+			if ! endpoint="$(REDIS_CLI_TIMEOUT=10 redis_cli CLUSTER NODES 2>>"$ARTIFACT_DIR/redis-cluster.err" |
+				awk '$3 ~ /(^|,)myself(,|$)/ {split($2, addr, "@"); print addr[1]}')" || [[ -z "$endpoint" ]]; then
+				note_block "cannot identify this replica from CLUSTER NODES"
+				return
+			fi
+			if [[ -z "$(redis_online_slave "$peer" "$endpoint")" ]]; then
+				note_block "redis primary $host does not report replica $endpoint online"
+				return
+			fi
+			note_pass "redis primary $host confirms replica $endpoint is online"
+		fi
 		count="$(redis_field min_slaves_good_slaves "$peer")"
 	fi
 	if ! read -r minimum lag < <(redis_write_policy "${address[@]}"); then
@@ -367,6 +389,8 @@ redis_check_writes() {
 		note_block "cannot verify good replica count on redis primary $host"
 	elif ((count < minimum)); then
 		note_block "redis replica count $count is already below min-replicas-to-write=$minimum on $host"
+	elif [[ "$VA_PHASE" == post ]]; then
+		note_pass "redis primary $host meets its write policy (good replicas=$count, min-replicas-to-write=$minimum)"
 	elif ((count == minimum)); then
 		local risk="redis $host may reject writes for this shard during maintenance (remaining replicas=$((count - 1)), min-replicas-to-write=$minimum)"
 		if [[ "$VA_PHASE" == pre ]]; then
