@@ -1,0 +1,126 @@
+# Role guide
+
+Start with the [host baseline](../README.md#before-patching). Before retrying
+`prepare`, check service state. A REVIEW or BLOCK can follow a service change.
+
+## Role detection
+
+`pre` and `post` check the host and all matching roles by default.
+Service names below refer to loaded systemd units unless indicated otherwise.
+
+| Role | Detected by |
+| --- | --- |
+| [`consul`](#consul) | `consul.service` |
+| `elastic` | Elasticsearch, Graylog or MongoDB container |
+| [`gitlab`](#gitlab) | `gitlab-runsvdir.service` or `/opt/gitlab/service` |
+| [`haproxy`](#haproxy-and-keepalived) | `haproxy.service`, including masked |
+| [`k8s`](#kubernetes) | `kubelet.service` |
+| [`kafka`](#kafka) | `kafka.service` |
+| `kong` | `kong-enterprise-edition.service` or `kong.service` |
+| [`minio`](#minio) | `minio.service` |
+| `monitor` | Prometheus or Grafana container |
+| `nexus` | Listed `nexus*` unit, `/opt/sonatype/nexus` or `/opt/sonatype/nexus3` |
+| `nfs` | At least one export from `exportfs -v` |
+| `nginx` | `nginx.service` |
+| `postgres` | Listed `postgresql*` unit |
+| [`redis`](#redis-cluster) | Listed `redis*` unit or `/etc/redis/redis.conf` |
+| `runner` | `gitlab-runner.service` |
+| `vault` | `vault.service` or Vault container |
+
+Repeat `--role NAME` to select specific roles. A filtered `post` checks the
+host and only the selected roles recorded by `pre`.
+See `./va-check.sh --help` for all options.
+
+## Redis Cluster
+
+Verify an off-host backup and check the role reported by `pre`.
+`/etc/redis/redis.conf` must specify `cluster-enabled yes` or `cluster-enabled no`.
+Use credentials that can read `INFO replication`, `INFO persistence` and
+`CONFIG GET` for `save`, `min-replicas-to-write` and `min-replicas-max-lag` on both nodes.
+
+- If taking this host offline would violate `min-replicas-to-write`, `pre`
+  reports REVIEW and `prepare` blocks. For approved downtime, pause affected
+  writers and append `--allow-redis-write-downtime` to `prepare`. The warning remains.
+- An existing replica shortage or unknown write policy blocks both commands.
+
+```bash
+./va-check.sh prepare "${PRE:?Set PRE first}" --role redis
+```
+
+On a primary, `prepare` promotes a replica and waits for the old primary to
+synchronize. It skips failover on a replica.
+
+After `post`, run `./va-check.sh resume "$PRE" --role redis`. It checks health without failing back.
+Verify replication and application writes.
+
+## Kubernetes
+
+Run `prepare` and `resume` **from a control-plane node**. Set `NODE` to the
+target's Kubernetes name. Draining respects PodDisruptionBudgets and can
+delete `emptyDir` data. Review these volumes first.
+
+```bash
+./va-check.sh prepare --node "${NODE:?Set NODE first}"
+```
+
+For a control-plane target, `prepare` first checks that no other control-plane
+node is cordoned, snapshots etcd and transfers leadership if needed.
+
+Check workloads and critical services before patching. Review the pod inventories
+and `k8s-drain.log`. A failed drain can leave the target cordoned.
+
+After `post` on the target, run `./va-check.sh resume --node "$NODE"`
+to uncordon it once Ready.
+
+## HAProxy and Keepalived
+
+Back up configuration and boot files separately. Changes to the Keepalived
+configuration or VIP list since `pre` block maintenance.
+
+```bash
+./va-check.sh prepare "$PRE" --role haproxy
+```
+
+If this host owns a VIP, `prepare` masks Keepalived, waits for the VIP to leave,
+then masks HAProxy. The masks survive reboot. A failed handover probe triggers
+no rollback. Verify VIP ownership and service state before recovery.
+
+**Run `./va-check.sh resume "$PRE" --role haproxy` even after a passing `post`.**
+When both services are masked, `post` defers HAProxy listener checks.
+`resume` validates the configuration, restores HAProxy before Keepalived
+and checks the original listeners.
+
+- In `keepalived-check.txt`, only `auth_pass` truncation (exit 5) or the script
+  security warning with optional truncation (exit 6) qualify for REVIEW.
+  Additional diagnostics on these exits block maintenance.
+- VIP probes run from the patch target. Check client access separately.
+  A captured VIP port `9000` triggers MinIO HTTPS probes with certificate verification disabled.
+
+## GitLab
+
+Check free space for the full backup. The script requires 2 GiB on `/var`,
+but the archives may need more.
+
+```bash
+./va-check.sh backup --role gitlab
+```
+
+Verify the registry database dump, configuration archive and application
+archive listed in `gitlab-backup-paths.txt` before upgrading.
+
+## Kafka
+
+Confirm the client can see all topics and their configurations.
+If stopping this broker would leave too few in-sync replicas, review
+`kafka-at-risk.txt` and confirm downtime is approved. Single-copy partitions
+on the broker will be unavailable during restart.
+
+## Consul
+
+`pre` requires healthy Autopilot status and a failure tolerance of at least one.
+
+## MinIO
+
+If discovery finds no pool endpoints, `pre` flags local-only checks for review.
+A non-200 response from `cluster?maintenance=true` blocks patching even when
+`live` returns 200.
