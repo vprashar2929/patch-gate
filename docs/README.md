@@ -61,14 +61,19 @@ Verify replication and application writes.
 ## Kubernetes
 
 Run `prepare` and `resume` **from a control-plane node**. Set `NODE` to the
-target's Kubernetes name. Draining respects PodDisruptionBudgets and can
-delete `emptyDir` data. Review these volumes first.
+target's Kubernetes name.
 
 ```bash
 ./va-check.sh prepare --node "${NODE:?Set NODE first}"
 ```
 
-For a control-plane target, `prepare` first checks that no other control-plane
+`prepare` checks for blockers with `kubectl drain --dry-run=client` before
+cordoning or moving etcd leadership. If the check passes, preparation continues
+automatically. If `emptyDir` blocks the drain, review the listed pods. Rerun
+with `--delete-emptydir-data` only if all evicted pods can lose that data.
+The drain still respects PodDisruptionBudgets.
+
+For a control-plane target, `prepare` checks that no other control-plane
 node is cordoned, snapshots etcd and transfers leadership if needed.
 
 Check workloads and critical services before patching. Review the pod inventories
