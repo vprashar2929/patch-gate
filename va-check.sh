@@ -24,6 +24,7 @@ source "$ROOT/checks/host.sh" || exit 2
 
 SHOW_USAGE=false
 ALLOW_REDIS_WRITE_DOWNTIME=false
+DELETE_EMPTYDIR_DATA=false
 ONLY_ROLES=""
 TARGET_NODE=""
 VA_ROOT="${VA_ROOT:-$HOME/patch-gate}"
@@ -39,8 +40,8 @@ cmd_help() {
 	cat <<EOF
 Usage:
   $scr pre [--role NAME]
-  $scr prepare [pre-artifact-directory] [--role NAME] [--node NODE]
-               [--allow-redis-write-downtime]
+  $scr prepare [pre-artifact-directory] [--role NAME] [--allow-redis-write-downtime]
+  $scr prepare --node NODE [--delete-emptydir-data]
   $scr backup [--role NAME]
   $scr post <pre-artifact-directory> [--role NAME]
   $scr resume [pre-artifact-directory] [--role NAME] [--node NODE]
@@ -70,7 +71,7 @@ prepare does not fail a Redis replica back. A Kubernetes master is drained
 only after its etcd snapshot, and only while no other master is cordoned.
 Kubernetes prepare saves pod inventories before and after drain. Exit 0
 confirms the drain completed; review workloads and required infrastructure
-checks before dnf or reboot. Drain permits emptyDir deletion; review volumes first.
+checks before dnf or reboot.
 sudo is NOEXEC on these servers. Role commands call one binary at a time.
 The GitLab backup command sudo's the omnibus gitlab-backup and gitlab-ctl
 programs. Those are the commands that write the three archives.
@@ -80,6 +81,9 @@ Options:
                   (repeat the flag for a second role)
   --node NODE     required for Kubernetes prepare and resume. Selects only k8s.
                   Run this on a master.
+  --delete-emptydir-data
+                  Only with prepare --node. Allow drain to discard emptyDir
+                  data for all evicted pods on the node after review.
   --allow-redis-write-downtime
                   For prepare only. Acknowledge an approved Redis write
                   interruption. Existing replica shortages still block.
@@ -116,6 +120,10 @@ parse_args() {
 			;;
 		--allow-redis-write-downtime)
 			ALLOW_REDIS_WRITE_DOWNTIME=true
+			shift
+			;;
+		--delete-emptydir-data)
+			DELETE_EMPTYDIR_DATA=true
 			shift
 			;;
 		--role)
@@ -397,6 +405,9 @@ main() {
 		[[ -z "$ONLY_ROLES" || "$ONLY_ROLES" == k8s ]] || die "--node selects only the k8s role"
 		[[ -f "$ROOT/checks/k8s.sh" ]] || die "--node requires checks/k8s.sh"
 		ONLY_ROLES=k8s
+	fi
+	if $DELETE_EMPTYDIR_DATA; then
+		[[ "$cmd" == prepare && -n "$TARGET_NODE" ]] || die "--delete-emptydir-data requires prepare --node"
 	fi
 	if $ALLOW_REDIS_WRITE_DOWNTIME; then
 		[[ "$cmd" == prepare ]] || die "--allow-redis-write-downtime is only valid for prepare"

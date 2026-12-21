@@ -704,7 +704,7 @@ k8s_cordon_drain() {
 	fi
 	note_pass "$node is cordoned"
 	info "draining $node. This can take up to 15 minutes."
-	k8s_kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=15m \
+	k8s_kubectl drain "$@" \
 		2>&1 | tee "$ARTIFACT_DIR/k8s-drain.log"
 	drain_status=("${PIPESTATUS[@]}")
 	if ! printf 'drain_exit_code=%s\nlog_exit_code=%s\n' "${drain_status[0]}" "${drain_status[1]}" \
@@ -735,6 +735,7 @@ k8s_cordon_drain() {
 # that member leads. Static etcd and API pods stay.
 k8s_prepare() {
 	local why other rc
+	local -a drain_args
 	if ! k8s_kubectl get nodes >/dev/null 2>"$ARTIFACT_DIR/k8s-nodes.err"; then
 		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
 		note_block "kubectl cannot list nodes from this host${why:+: $why}"
@@ -742,6 +743,17 @@ k8s_prepare() {
 		return 0
 	fi
 	k8s_resolve_node "$TARGET_NODE" || return 0
+	drain_args=("$K8S_NODE" --ignore-daemonsets --timeout=15m)
+	if $DELETE_EMPTYDIR_DATA; then
+		drain_args+=(--delete-emptydir-data)
+		info "drain may discard emptyDir data for all evicted pods on $K8S_NODE"
+	fi
+	# Check kubectl's pod filters before cordoning or moving etcd leadership.
+	if ! k8s_kubectl drain "${drain_args[@]}" --dry-run=client >"$ARTIFACT_DIR/k8s-drain-preflight.log" 2>&1; then
+		cat "$ARTIFACT_DIR/k8s-drain-preflight.log" >&2
+		note_block "drain preflight failed for $K8S_NODE. See k8s-drain-preflight.log"
+		return 0
+	fi
 	k8s_control_plane "$K8S_NODE"
 	rc=$?
 	if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then
@@ -762,7 +774,7 @@ k8s_prepare() {
 		fi
 		k8s_prepare_master_etcd "$K8S_NODE" || return 0
 	fi
-	k8s_cordon_drain "$K8S_NODE"
+	k8s_cordon_drain "${drain_args[@]}"
 }
 
 k8s_resume() {
