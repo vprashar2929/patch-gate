@@ -32,7 +32,7 @@ Each run saves its findings in `results.tsv`.
 Complete the pre-upgrade steps for each matching role.
 
 - [Redis failover](docs/README.md#redis-cluster)
-- [Kubernetes drain](docs/README.md#kubernetes)
+- [Kubernetes drain and optional containerd upgrade](docs/README.md#kubernetes)
 - [HAProxy handover](docs/README.md#haproxy-and-keepalived)
 - [GitLab backup](docs/README.md#gitlab)
 
@@ -53,5 +53,6 @@ before moving to the next host.
 
 ## Development
 
-`make tools` installs ShellCheck and shfmt. `make lint` runs the CI checks.
-`make fmt` formats the scripts.
+`make tools` installs ShellCheck and shfmt. `make lint` runs both checks.
+`make fmt` formats the scripts. Run `bash hack/test-containerd.sh` to test
+rollback without touching host services.

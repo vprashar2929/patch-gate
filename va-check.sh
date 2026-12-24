@@ -9,6 +9,7 @@
 #   ./va-check.sh pre
 #   ./va-check.sh prepare
 #   ./va-check.sh backup
+#   ./va-check.sh upgrade-containerd --node worker-1 --confirm-drained
 #   # dnf upgrade and reboot stay manual
 #   ./va-check.sh post ~/patch-gate/<directory printed by pre>
 #   ./va-check.sh resume
@@ -25,6 +26,7 @@ source "$ROOT/checks/host.sh" || exit 2
 SHOW_USAGE=false
 ALLOW_REDIS_WRITE_DOWNTIME=false
 DELETE_EMPTYDIR_DATA=false
+CONFIRM_DRAINED=false
 ONLY_ROLES=""
 TARGET_NODE=""
 VA_ROOT="${VA_ROOT:-$HOME/patch-gate}"
@@ -42,6 +44,7 @@ Usage:
   $scr pre [--role NAME]
   $scr prepare [pre-artifact-directory] [--role NAME] [--allow-redis-write-downtime]
   $scr prepare --node NODE [--delete-emptydir-data]
+  $scr upgrade-containerd --node NODE --confirm-drained [archive.tar.gz]
   $scr backup [--role NAME]
   $scr post <pre-artifact-directory> [--role NAME]
   $scr resume [pre-artifact-directory] [--role NAME] [--node NODE]
@@ -55,6 +58,10 @@ Commands:
                   and move leadership first if needed
                   Redis: fail over when this node is a cluster master
                   HAProxy: mask keepalived and haproxy when this host holds a VIP
+  upgrade-containerd
+                  on the drained node, back up and replace the standalone
+                  Linux amd64 runtime with 2.0.12, then verify both services
+                  Default archive: ~/containerd-2.0.12-linux-amd64.tar.gz
   backup          write recovery copies for installed roles that define one
                   GitLab writes the registry dump, the config tar, and the
                   application tar. pre does not write those copies
@@ -81,8 +88,11 @@ programs. Those are the commands that write the three archives.
 Options:
   --role NAME     run only this role. pre and post still run the host checks
                   (repeat the flag for a second role)
-  --node NODE     required for Kubernetes prepare and resume. Selects only k8s.
-                  Run this on a master.
+  --node NODE     select only k8s. Run prepare and resume on a master.
+                  Run upgrade-containerd on the target itself.
+  --confirm-drained
+                  Only with upgrade-containerd. Confirm a successful drain and
+                  workload recovery. Workers cannot verify this via admin.conf.
   --delete-emptydir-data
                   Only with prepare --node. Allow drain to discard emptyDir
                   data for all evicted pods on the node after review.
@@ -96,6 +106,7 @@ Examples:
   $scr pre --role kafka
   $scr prepare
   $scr prepare --node worker-1.example
+  $scr upgrade-containerd --node worker-1.example --confirm-drained
   $scr prepare --node master-1.example
   $scr backup
   $scr post ~/patch-gate/kafka1-20261206T180000Z
@@ -126,6 +137,10 @@ parse_args() {
 			;;
 		--delete-emptydir-data)
 			DELETE_EMPTYDIR_DATA=true
+			shift
+			;;
+		--confirm-drained)
+			CONFIRM_DRAINED=true
 			shift
 			;;
 		--role)
@@ -344,6 +359,17 @@ cmd_prepare() {
 	summary_exit
 }
 
+cmd_upgrade_containerd() {
+	VA_PHASE="upgrade-containerd"
+	begin_stamp "$VA_PHASE"
+	print_banner
+	# shellcheck source=checks/k8s.sh
+	source "$ROOT/checks/k8s.sh" || die "cannot load checks/k8s.sh"
+	# shellcheck source=checks/k8s-containerd.bash
+	source "$ROOT/checks/k8s-containerd.bash" || die "cannot load checks/k8s-containerd.bash"
+	k8s_upgrade_containerd "$@"
+}
+
 cmd_resume() {
 	VA_PHASE="resume"
 	begin_stamp resume "${1:-}"
@@ -403,10 +429,17 @@ main() {
 		exit 0
 	fi
 	if [[ -n "$TARGET_NODE" ]]; then
-		[[ "$cmd" == prepare || "$cmd" == resume ]] || die "--node is only valid for prepare and resume"
+		[[ "$cmd" == prepare || "$cmd" == resume || "$cmd" == upgrade-containerd ]] ||
+			die "--node is only valid for prepare, resume and upgrade-containerd"
 		[[ -z "$ONLY_ROLES" || "$ONLY_ROLES" == k8s ]] || die "--node selects only the k8s role"
 		[[ -f "$ROOT/checks/k8s.sh" ]] || die "--node requires checks/k8s.sh"
 		ONLY_ROLES=k8s
+	fi
+	if [[ "$cmd" == upgrade-containerd ]]; then
+		[[ -n "$TARGET_NODE" ]] || die "upgrade-containerd requires --node for the local node"
+		$CONFIRM_DRAINED || die "after drain and workload recovery, rerun with --confirm-drained"
+	elif $CONFIRM_DRAINED; then
+		die "--confirm-drained is only valid for upgrade-containerd"
 	fi
 	if $DELETE_EMPTYDIR_DATA; then
 		[[ "$cmd" == prepare && -n "$TARGET_NODE" ]] || die "--delete-emptydir-data requires prepare --node"
@@ -423,6 +456,7 @@ main() {
 	case "$cmd" in
 	pre) cmd_pre ;;
 	prepare) cmd_prepare "${REMAINING[0]:-}" ;;
+	upgrade-containerd) cmd_upgrade_containerd "${REMAINING[0]:-}" ;;
 	backup) cmd_backup ;;
 	post) cmd_post "${REMAINING[0]:-}" ;;
 	resume) cmd_resume "${REMAINING[0]:-}" ;;

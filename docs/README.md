@@ -93,6 +93,38 @@ cluster-wide. A missing target blocks immediately. Recovery checks retry for
 up to three minutes. Outstanding issues and failed queries trigger REVIEW
 without reversing the drain or uncordon.
 
+### Upgrade standalone containerd
+
+After a successful drain and workload review, run this **on the drained
+node** as your login user before the manual reboot. Use the same node name
+as for `prepare`. Include `checks/k8s-containerd.bash` when copying patch-gate.
+
+```bash
+./va-check.sh upgrade-containerd --node worker-1.example --confirm-drained
+```
+
+`--confirm-drained` records your confirmation. The command compares the first
+DNS label with the local short hostname and checks the cordon when
+`/etc/kubernetes/admin.conf` is available. Workers usually lack that file.
+
+This upgrades standalone 2.0.x installs in `/usr/local/bin` to 2.0.12.
+Place the [official Linux amd64 release](https://github.com/containerd/containerd/releases/tag/v2.0.12)
+at `~/containerd-2.0.12-linux-amd64.tar.gz` or pass its path as the last argument.
+The command checks the archive and binary SHA-256 digests. A healthy node
+already running the exact release skips the restart.
+
+The command backs up the binaries, configuration and unit under `/root`.
+It stops kubelet and containerd, replaces `containerd`, `containerd-shim-runc-v2`
+and `ctr`, restores SELinux labels, then starts containerd and kubelet.
+The artifact records the backup path in `containerd-backup-path.txt` and
+the running versions in `after-ctr.txt` and `after-crictl.txt`.
+
+A failed replacement, restart or runtime check triggers recovery. Recovery
+restarts both services independently of network readiness and artifact writes.
+On BLOCK, keep the node cordoned and verify the running version and service
+health before retrying. After reboot, `post` flags the version change for
+REVIEW. Confirm the version and node readiness before `resume`.
+
 ## HAProxy and Keepalived
 
 Back up configuration and boot files separately. Changes to the Keepalived
