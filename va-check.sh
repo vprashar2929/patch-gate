@@ -50,16 +50,17 @@ Usage:
 Commands:
   pre             record host and role health, then print the artifact path
   prepare         move work off this host before the manual dnf and reboot
-                  Kubernetes: from a master, cordon and drain the named node.
-                  Workload recovery is checked manually. A master
-                  node is snapshotted first, and etcd leadership moves off it
+                  Kubernetes: from a master, cordon and drain the named node,
+                  then check cluster recovery. For a master, snapshot etcd
+                  and move leadership first if needed
                   Redis: fail over when this node is a cluster master
                   HAProxy: mask keepalived and haproxy when this host holds a VIP
   backup          write recovery copies for installed roles that define one
                   GitLab writes the registry dump, the config tar, and the
                   application tar. pre does not write those copies
   post            compare with a pre artifact from this host, including roles.txt
-  resume          uncordon a Ready Kubernetes node, or unmask haproxy and keepalived
+  resume          check Kubernetes node conditions, uncordon and verify recovery,
+                  or unmask haproxy and keepalived
                   Redis is left on the role it has after reboot
 
 The script does not run dnf and does not reboot.
@@ -69,9 +70,10 @@ setup, a captured VIP listener on port 9000 is checked as HTTPS MinIO with curl 
 VIP checks run from this host; peer services and unique ownership are not verified.
 prepare does not fail a Redis replica back. A Kubernetes master is drained
 only after its etcd snapshot, and only while no other master is cordoned.
-Kubernetes prepare saves pod inventories before and after drain. Exit 0
-confirms the drain completed; review workloads and required infrastructure
-checks before dnf or reboot.
+Kubernetes prepare saves pod inventories and checks that the target stays
+cordoned and drained. Resume checks DaemonSet pods on the target. Both check
+node readiness, Pending pods and Deployment availability cluster-wide.
+Verify critical services separately.
 sudo is NOEXEC on these servers. Role commands call one binary at a time.
 The GitLab backup command sudo's the omnibus gitlab-backup and gitlab-ctl
 programs. Those are the commands that write the three archives.

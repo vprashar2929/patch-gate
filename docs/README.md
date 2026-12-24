@@ -76,11 +76,22 @@ The drain still respects PodDisruptionBudgets.
 For a control-plane target, `prepare` checks that no other control-plane
 node is cordoned, snapshots etcd and transfers leadership if needed.
 
-Check workloads and critical services before patching. Review the pod inventories
-and `k8s-drain.log`. A failed drain can leave the target cordoned.
+After draining, `prepare` blocks if the target loses its cordon. It flags
+remaining active pods for REVIEW, excluding DaemonSets and static mirror pods.
+Verify critical services before patching. A failed drain can leave the target
+cordoned. Check the pod inventories and `k8s-drain.log`.
 
-After `post` on the target, run `./va-check.sh resume --node "$NODE"`
-to uncordon it once Ready.
+After `post` on the target, run `./va-check.sh resume --node "$NODE"`.
+Before uncordoning, `resume` requires `Ready=True` and `False` for memory, disk
+and PID pressure. `NetworkUnavailable` must be `False` when reported.
+If the node is cordoned again during recovery, `resume` blocks.
+It checks DaemonSet pods even on an already schedulable node. An empty result,
+an unready pod or a terminating pod triggers REVIEW.
+
+Both commands check node readiness, Pending pods and Deployment availability
+cluster-wide. A missing target blocks immediately. Recovery checks retry for
+up to three minutes. Outstanding issues and failed queries trigger REVIEW
+without reversing the drain or uncordon.
 
 ## HAProxy and Keepalived
 
