@@ -55,4 +55,4 @@ before moving to the next host.
 
 `make tools` installs ShellCheck and shfmt. `make lint` runs both checks.
 `make fmt` formats the scripts. Run `bash hack/test-containerd.sh` to test
-rollback without touching host services.
+readiness and rollback without touching host services.

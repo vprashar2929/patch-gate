@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise rollback without touching host services or using real sudo.
+# Exercise CRI readiness and rollback without touching host services or using real sudo.
 set -eu -o pipefail
 cd "$(dirname "$0")/.."
 source lib.sh
@@ -52,9 +52,13 @@ sudo() {
 		;;
 	"$bin/ctr") printf 'Server:\n  Version: v%s\n' "$previous" ;;
 	"$bin/crictl")
-		case "${!#}" in
+		[[ "$2" != --runtime-endpoint ]] || shift 2
+		case "$2" in
 		version) printf 'RuntimeName: containerd\nRuntimeVersion: v%s\n' "$previous" ;;
-		info) printf '{"runtimeReady": true, "networkReady": %s}\n' "$network" ;;
+		info)
+			[[ "$3 $4 $5" == "-o go-template --template" ]] || return 1
+			printf '%s\n' "$conditions" '{"status":{}}'
+			;;
 		*) return 1 ;;
 		esac
 		;;
@@ -62,9 +66,27 @@ sudo() {
 	esac
 }
 
+# crictl emits condition pairs followed by the original JSON. Only the JSON
+# belongs in the artifact, including when a readiness check fails.
+check_readiness() {
+	local expected=$1 conditions=$2 output rc=0
+	output="$(k8s_crictl_info "$bin/crictl")" || rc=$?
+	[[ "$rc" == "$expected" && "$output" == '{"status":{}}' ]] || {
+		echo "Expected readiness $expected, got $rc for $conditions" >&2
+		exit 1
+	}
+}
+
+check_readiness 1 $'"RuntimeReady"=false\n"NetworkReady"=true\n"ContainerdHasNoDeprecationWarnings"=true'
+check_readiness 0 $'"NetworkReady"=true\n"RuntimeReady"=true\n"ContainerdHasNoDeprecationWarnings"=false'
+check_readiness 1 $'"NetworkReady"=false\n"RuntimeReady"=true'
+check_readiness 2 '"NetworkReady"=true'
+check_readiness 2 '"RuntimeReady"=true'
+
 for scenario in failed-unit missing-artifacts network-down live-process; do
 	echo "Rollback test: $scenario"
-	containerd=failed kubelet=inactive pid=0 network=true
+	containerd=failed kubelet=inactive pid=0
+	conditions=$'"RuntimeReady"=true\n"NetworkReady"=true'
 	recovery=restore
 	ARTIFACT_DIR="$tmp"
 	case "$scenario" in
@@ -72,7 +94,7 @@ for scenario in failed-unit missing-artifacts network-down live-process; do
 		containerd=inactive
 		ARTIFACT_DIR="$tmp/missing"
 		;;
-	network-down) network=false ;;
+	network-down) conditions=$'"RuntimeReady"=true\n"NetworkReady"=false' ;;
 	live-process) pid=42 ;;
 	esac
 	for file in "${files[@]}"; do

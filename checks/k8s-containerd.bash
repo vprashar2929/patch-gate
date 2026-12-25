@@ -103,8 +103,7 @@ containerd_runtime_ready() {
 		$1=="RuntimeVersion:" { sub(/^v/, "", $2); version=$2 }
 		END { exit !(name=="containerd" && version==v) }
 	' <<<"$cri_version" || return 1
-	cri_info="$(sudo "$bin/crictl" --runtime-endpoint "unix://$socket" info)" || return 1
-	k8s_crictl_state - <<<"$cri_info"
+	cri_info="$(k8s_crictl_info "$bin/crictl" --runtime-endpoint "unix://$socket")"
 }
 
 containerd_save_evidence() {

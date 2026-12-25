@@ -32,50 +32,47 @@ k8s_unit() {
 	fi
 }
 
-# crictl info pretty-prints JSON, so "type" and "status" are on different lines.
-# ready, false, or missing.
-k8s_crictl_state() {
+# Ask crictl to pair each condition with its own boolean, regardless of JSON
+# field order. Keep the full JSON from the same response as the only stdout.
+# Return 0 for ready, 1 for explicitly false and 2 for unknown.
+k8s_crictl_info() {
+	local crictl="$1" reply
+	shift
+	local format='{{with index . "status"}}
+{{range .conditions}}{{printf "%q=%t\n" .type .status}}{{end}}
+{{else}}
+"RuntimeReady"={{printf "%t" (index . "runtimeReady")}}
+"NetworkReady"={{printf "%t" (index . "networkReady")}}
+{{end}}
+{{json .}}'
+	reply="$(sudo "$crictl" "$@" info -o go-template --template "$format")" || return 2
 	awk '
-		/"type": "RuntimeReady"/ {
-			kind = "runtime"
-			if ($0 ~ /"status": true/) { ok["runtime"] = 1; kind = "" }
-			else if ($0 ~ /"status": false/) { bad["runtime"] = 1; kind = "" }
-		}
-		/"type": "NetworkReady"/ {
-			kind = "network"
-			if ($0 ~ /"status": true/) { ok["network"] = 1; kind = "" }
-			else if ($0 ~ /"status": false/) { bad["network"] = 1; kind = "" }
-		}
-		/"runtimeReady": true/ { ok["runtime"] = 1; kind = "" }
-		/"networkReady": true/ { ok["network"] = 1; kind = "" }
-		kind != "" && /"status": true/ { ok[kind] = 1; kind = "" }
-		kind != "" && /"status": false/ { bad[kind] = 1; kind = "" }
+		/^"RuntimeReady"=true$/ { runtime=1 }
+		/^"NetworkReady"=true$/ { network=1 }
+		/^"(RuntimeReady|NetworkReady)"=false$/ { bad=1 }
+		/^[{].*[}]$/ { print; info=1 }
 		END {
-			if (bad["runtime"] || bad["network"]) exit 1
-			if (ok["runtime"] && ok["network"]) exit 0
-			exit 2
+			if (bad) exit 1
+			if (!(runtime && network && info)) exit 2
 		}
-	' "$1"
+	' <<<"$reply"
 }
 
 k8s_crictl() {
-	local state
+	local state=0
 	if [[ ! -x /usr/local/bin/crictl ]]; then
 		note_review "crictl is not installed at /usr/local/bin/crictl"
 		return 0
 	fi
-	if ! sudo /usr/local/bin/crictl info >"$ARTIFACT_DIR/crictl-info.txt" 2>"$ARTIFACT_DIR/crictl-info.err"; then
+	k8s_crictl_info /usr/local/bin/crictl >"$ARTIFACT_DIR/crictl-info.txt" 2>"$ARTIFACT_DIR/crictl-info.err" || state=$?
+	if [[ ! -s "$ARTIFACT_DIR/crictl-info.txt" ]]; then
 		note_review "crictl info failed"
-		return 0
-	fi
-	k8s_crictl_state "$ARTIFACT_DIR/crictl-info.txt"
-	state=$?
-	if [[ "$state" -eq 0 ]]; then
+	elif [[ "$state" -eq 0 ]]; then
 		note_pass "containerd runtime and network are ready"
 	elif [[ "$state" -eq 1 ]]; then
 		note_block "containerd RuntimeReady or NetworkReady is false"
 	else
-		note_review "crictl info has no RuntimeReady and NetworkReady status"
+		note_review "crictl info is missing RuntimeReady or NetworkReady"
 	fi
 }
 

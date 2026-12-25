@@ -60,6 +60,11 @@ Verify replication and application writes.
 
 ## Kubernetes
 
+Local readiness checks use `crictl info` with its built-in Go template and
+`json` function. If the check cannot confirm both `RuntimeReady` and
+`NetworkReady`, `upgrade-containerd` blocks. For `pre` and `post`, an explicit
+false value blocks and missing evidence triggers review.
+
 Run `prepare` and `resume` **from a control-plane node**. Set `NODE` to the
 target's Kubernetes name.
 
