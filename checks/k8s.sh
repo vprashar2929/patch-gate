@@ -372,8 +372,32 @@ k8s_unschedulable() {
 	esac
 }
 
-k8s_ready() {
-	k8s_kubectl get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>>"$ARTIFACT_DIR/k8s-nodes.err"
+k8s_resume_conditions() {
+	local node="$1" type status ready=Unknown memory=Unknown disk=Unknown pid=Unknown
+	local conditions="$ARTIFACT_DIR/k8s-node-conditions.txt"
+	# Some network plugins omit NetworkUnavailable.
+	local network=unreported
+	if ! k8s_kubectl get node "$node" --request-timeout=10s \
+		-o jsonpath='{range .status.conditions[*]}{.type}{" "}{.status}{"\n"}{end}' \
+		>"$conditions" 2>>"$ARTIFACT_DIR/k8s-nodes.err"; then
+		note_block "could not read conditions for $node. Uncordon was not run."
+		return 1
+	fi
+	while read -r type status; do
+		case "$type" in
+		Ready) ready="$status" ;;
+		MemoryPressure) memory="$status" ;;
+		DiskPressure) disk="$status" ;;
+		PIDPressure) pid="$status" ;;
+		NetworkUnavailable) network="$status" ;;
+		esac
+	done <"$conditions"
+	if [[ "$ready" != True || "$memory" != False || "$disk" != False || "$pid" != False ||
+		("$network" != unreported && "$network" != False) ]]; then
+		note_block "$node Ready=$ready MemoryPressure=$memory DiskPressure=$disk PIDPressure=$pid NetworkUnavailable=$network. Uncordon was not run."
+		return 1
+	fi
+	note_pass "$node is Ready with no pressure or reported network outage"
 }
 
 # etcdctl table rows. endpoint, id, is-leader, is-learner, errors.
@@ -681,6 +705,93 @@ k8s_capture_pods() {
 		2>>"$ARTIFACT_DIR/k8s-pods-$stage.err"
 }
 
+# Return 1 for a failed query, 2 for a missing node or unexpected cordon state.
+k8s_recovery_issues() {
+	local nodes target fields pods
+	nodes="$(k8s_kubectl get nodes --request-timeout=10s \
+		-o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\t"}{.spec.unschedulable}{"\n"}{end}')" || return 1
+	target="$(awk -F '\t' -v node="$K8S_NODE" '$1 == node { print ($3 == "true" ? "cordoned" : "schedulable") }' <<<"$nodes")" || return 1
+	if [[ -z "$target" ]]; then
+		echo "target node $K8S_NODE is missing during $VA_PHASE"
+		return 2
+	fi
+	if [[ "$VA_PHASE" == prepare && "$target" != cordoned ]]; then
+		echo "$K8S_NODE is no longer cordoned after drain"
+		return 2
+	fi
+	if [[ "$VA_PHASE" == resume && "$target" == cordoned ]]; then
+		echo "$K8S_NODE was cordoned again during resume"
+		return 2
+	fi
+	awk -F '\t' '$2 != "True" { print "node " $1 " is not Ready" }' <<<"$nodes" || return 1
+
+	k8s_kubectl get pods -A --field-selector=status.phase=Pending --request-timeout=10s \
+		-o jsonpath='{range .items[*]}{"Pending pod "}{.metadata.namespace}{"/"}{.metadata.name}{"\n"}{end}' || return 1
+
+	# Kubernetes omits availableReplicas when the count is zero.
+	k8s_kubectl get deployments -A --request-timeout=10s \
+		-o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{.spec.replicas}{" "}{.status.availableReplicas}{"\n"}{end}' |
+		awk '$3 + 0 < $2 { print "deployment " $1 " has " ($3 + 0) "/" $2 " replicas available" }' || return 1
+
+	# Preserve empty fields for pods without a controller, Ready condition or annotations.
+	fields='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{"\t"}'
+	fields+='{.metadata.ownerReferences[?(@.controller==true)].kind}{"\t"}'
+	fields+='{.status.phase}{"\t"}{.metadata.annotations.kubernetes\.io/config\.mirror}{"\t"}'
+	fields+='{.status.conditions[?(@.type=="Ready")].status}{"\t"}{.metadata.deletionTimestamp}{"\n"}{end}'
+	pods="$(k8s_kubectl get pods -A --field-selector="spec.nodeName=$K8S_NODE" --request-timeout=10s \
+		-o jsonpath="$fields")" || return 1
+	awk -F '\t' -v phase="$VA_PHASE" -v node="$K8S_NODE" '
+		NF == 0 { next }
+		phase == "prepare" {
+			if ($2 != "DaemonSet" && $3 != "Succeeded" && $3 != "Failed" && $4 == "")
+				print "pod " $1 " remains on " node " after drain"
+			next
+		}
+		$2 == "DaemonSet" {
+			found = 1
+			if ($5 != "True" || $6 != "") print "DaemonSet pod " $1 " is unready or terminating"
+		}
+		END { if (phase == "resume" && !found) print "no DaemonSet pods found on " node }
+	' <<<"$pods" || return 1
+}
+
+# Give replacement pods time to start. Only the final findings count as REVIEW.
+k8s_check_recovery() {
+	local deadline=$((SECONDS + 180)) waiting=false issues issue why rc
+	local log="$ARTIFACT_DIR/k8s-recovery.err"
+	while true; do
+		issues="$(k8s_recovery_issues 2>"$log")"
+		rc=$?
+		if [[ "$rc" -eq 2 ]]; then
+			note_block "$issues"
+			return 0
+		fi
+		if [[ "$rc" -ne 0 ]]; then
+			why="$(k8s_log_line "$log")"
+			note_review "could not complete Kubernetes recovery checks${why:+: $why}. Check workloads manually."
+			break
+		fi
+		if [[ -z "$issues" ]]; then
+			note_pass "all nodes Ready, no Pending pods, deployments at desired availability"
+			if [[ "$VA_PHASE" == prepare ]]; then
+				note_pass "$K8S_NODE remains cordoned with no unexpected active pods"
+			else
+				note_pass "DaemonSet pods on $K8S_NODE are Ready"
+			fi
+			return 0
+		fi
+		((SECONDS + 10 <= deadline)) || break
+		if ! $waiting; then
+			info "waiting up to 3 minutes for Kubernetes recovery (${issues%%$'\n'*})"
+			waiting=true
+		fi
+		sleep 10
+	done
+	while IFS= read -r issue; do
+		[[ -z "$issue" ]] || note_review "$issue"
+	done <<<"$issues"
+}
+
 # Same cordon and drain for a worker and a master. DaemonSets and static pods stay.
 k8s_cordon_drain() {
 	local node="$1" why unsched
@@ -726,8 +837,9 @@ k8s_cordon_drain() {
 		return 0
 	fi
 	note_pass "cordon and drain completed for $node"
-	info "workload recovery was not checked. Review workloads and required infrastructure checks before dnf or reboot."
 	info "pod inventories: $ARTIFACT_DIR/k8s-pods-{before,after}.{txt,json}"
+	k8s_check_recovery
+	info "verify critical services before dnf or reboot"
 }
 
 # Drain runs on a master. A worker is cordoned and drained from there.
@@ -778,27 +890,21 @@ k8s_prepare() {
 }
 
 k8s_resume() {
-	local ready why unsched
+	local why unsched
 	if ! k8s_kubectl get nodes >/dev/null 2>"$ARTIFACT_DIR/k8s-nodes.err"; then
 		why="$(k8s_log_line "$ARTIFACT_DIR/k8s-nodes.err")"
 		note_block "kubectl cannot list nodes from this host${why:+: $why}"
 		return 0
 	fi
 	k8s_resolve_node "$TARGET_NODE" || return 0
-	if ! ready="$(k8s_ready "$K8S_NODE")"; then
-		note_block "could not read Ready for $K8S_NODE. Uncordon was not run."
-		return 0
-	fi
-	if [[ "$ready" != "True" ]]; then
-		note_block "$K8S_NODE Ready is ${ready:-empty}. uncordon was not run."
-		return 0
-	fi
+	k8s_resume_conditions "$K8S_NODE" || return 0
 	if ! unsched="$(k8s_unschedulable "$K8S_NODE")"; then
 		note_block "could not read scheduling state for $K8S_NODE. Uncordon was not run."
 		return 0
 	fi
 	if [[ "$unsched" == "false" ]]; then
-		note_pass "$K8S_NODE is Ready and already schedulable"
+		note_pass "$K8S_NODE is already schedulable"
+		k8s_check_recovery
 		return 0
 	fi
 	if ! k8s_kubectl uncordon "$K8S_NODE" >"$ARTIFACT_DIR/k8s-uncordon.txt" 2>&1; then
@@ -815,4 +921,5 @@ k8s_resume() {
 		return 0
 	fi
 	note_pass "$K8S_NODE is uncordoned"
+	k8s_check_recovery
 }
