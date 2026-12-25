@@ -53,6 +53,5 @@ before moving to the next host.
 
 ## Development
 
-`make tools` installs ShellCheck and shfmt. `make lint` runs both checks.
-`make fmt` formats the scripts. Run `bash hack/test-containerd.sh` to test
-readiness and rollback without touching host services.
+`make tools` installs ShellCheck and shfmt. `make lint` runs the CI checks.
+`make fmt` formats the scripts. `./va-check.sh self-test` runs offline checks.

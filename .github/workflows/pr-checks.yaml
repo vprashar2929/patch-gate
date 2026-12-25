@@ -15,6 +15,3 @@ jobs:
 
       - name: shellcheck and shfmt
         run: make lint
-
-      - name: Test containerd readiness and rollback
-        run: bash hack/test-containerd.sh

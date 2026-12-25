@@ -102,7 +102,7 @@ without reversing the drain or uncordon.
 
 After a successful drain and workload review, run this **on the drained
 node** as your login user before the manual reboot. Use the same node name
-as for `prepare`. Include `checks/k8s-containerd.bash` when copying patch-gate.
+as for `prepare`.
 
 ```bash
 ./va-check.sh upgrade-containerd --node worker-1.example --confirm-drained
