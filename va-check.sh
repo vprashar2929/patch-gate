@@ -27,6 +27,7 @@ SHOW_USAGE=false
 ALLOW_REDIS_WRITE_DOWNTIME=false
 DELETE_EMPTYDIR_DATA=false
 CONFIRM_DRAINED=false
+CONTAINERD_VERSION=2.0.12
 ONLY_ROLES=""
 TARGET_NODE=""
 VA_ROOT="${VA_ROOT:-$HOME/patch-gate}"
@@ -60,8 +61,9 @@ Commands:
                   HAProxy: mask keepalived and haproxy when this host holds a VIP
   upgrade-containerd
                   on the drained node, back up and replace the standalone
-                  Linux amd64 runtime with 2.0.12, then verify both services
-                  Default archive: ~/containerd-2.0.12-linux-amd64.tar.gz
+                  Linux amd64 runtime with $CONTAINERD_VERSION, then verify both services
+                  Default archive: ~/containerd-$CONTAINERD_VERSION-linux-amd64.tar.gz
+                  Keep the trusted .sha256sum file beside the archive.
   backup          write recovery copies for installed roles that define one
                   GitLab writes the registry dump, the config tar, and the
                   application tar. pre does not write those copies

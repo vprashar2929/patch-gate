@@ -113,10 +113,16 @@ DNS label with the local short hostname and checks the cordon when
 `/etc/kubernetes/admin.conf` is available. Workers usually lack that file.
 
 This upgrades standalone 2.0.x installs in `/usr/local/bin` to 2.0.12.
-Place the [official Linux amd64 release](https://github.com/containerd/containerd/releases/tag/v2.0.12)
-at `~/containerd-2.0.12-linux-amd64.tar.gz` or pass its path as the last argument.
-The command checks the archive and binary SHA-256 digests. A healthy node
-already running the exact release skips the restart.
+Place both files from the [Linux amd64 release](https://github.com/containerd/containerd/releases/tag/v2.0.12)
+in your home directory. For another directory, pass the archive path as the last argument.
+
+- `containerd-2.0.12-linux-amd64.tar.gz`
+- `containerd-2.0.12-linux-amd64.tar.gz.sha256sum`
+
+Verify the checksum file independently against the approved release before use.
+The command trusts that file, checks the archive and compares all three binaries
+with the extracted files. Keep both files for repeat runs. A healthy node
+already running the exact release skips the backup and restart.
 
 The command backs up the binaries, configuration and unit under `/root`.
 It stops kubelet and containerd, replaces `containerd`, `containerd-shim-runc-v2`

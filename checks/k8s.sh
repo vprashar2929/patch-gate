@@ -922,7 +922,7 @@ k8s_resume() {
 }
 
 # sudo is NOEXEC, so tar runs unprivileged and each service/file operation
-# runs separately. Only the three pinned executables cross into /usr/local/bin.
+# runs separately. Only the three runtime binaries go into /usr/local/bin.
 
 k8s_containerd_block() {
 	note_block "$*"
@@ -960,16 +960,9 @@ k8s_containerd_check_host() {
 	done
 }
 
-# Verify the privileged copies, even if the input archive or extraction
-# directory was changed after the initial checksum. Digests from the upstream
-# containerd v2.0.12 linux-amd64 release.
-k8s_containerd_verify_files() {
-	local dir="$1"
-	sudo sha256sum -c - <<EOF
-f8fad72565f7c2d2083c172a919486b24dff8143b5f366b5c62e822eed0d4888  $dir/containerd
-767523a637fc69c89ed35a8fd9f076761e42ff63adc48d02cce0e5fbb81170c1  $dir/containerd-shim-runc-v2
-37525d2ce0c6c85f3acbef40c2826b70a7afab6b9c91fe3da53b0b265879687b  $dir/ctr
-EOF
+k8s_containerd_version() {
+	k8s_version "$1/containerd" "$ARTIFACT_DIR/$2" || return 1
+	awk 'NR==1 {sub(/^v/, "", $3); print $3}' "$ARTIFACT_DIR/$2"
 }
 
 k8s_containerd_backup() {
@@ -991,20 +984,28 @@ k8s_containerd_backup() {
 }
 
 k8s_containerd_stage() {
-	local archive="$1" digest
-	digest=d30b9ac38287bf581a79bd8ab874e385047fb7583d2d7357ceeb4d2492842ca9
-	[[ -f "$archive" && -r "$archive" ]] || k8s_containerd_block "cannot read archive $archive"
-	[[ "$(sha256sum <"$archive")" == "$digest  -" ]] ||
-		k8s_containerd_block "archive SHA-256 differs from containerd $target linux-amd64"
-	write_artifact containerd-archive.sha256 "$digest"
-	tar -xzf "$archive" -C "$unpack" bin/containerd bin/containerd-shim-runc-v2 bin/ctr
-	stage="$(sudo mktemp -d "$bin/.containerd-stage-XXXXXXXX")"
-	sudo install -o root -g root -m 0755 "$unpack/bin/"{containerd,containerd-shim-runc-v2,ctr} "$stage/"
-	k8s_containerd_verify_files "$stage" >"$ARTIFACT_DIR/containerd-staged.sha256" ||
-		k8s_containerd_block "staged binaries failed verification. See containerd-staged.sha256"
-	sudo "$stage/containerd" --version >"$ARTIFACT_DIR/containerd-staged-version.txt"
-	sudo restorecon -n "$bin/containerd"
-	note_pass "verified the archive and all three staged containerd $target binaries"
+	local release="containerd-$target-linux-amd64.tar.gz" file
+	local archive="${1:-$HOME/$release}"
+	[[ -f "$archive" && -f "$archive.sha256sum" ]] ||
+		k8s_containerd_block "need $archive and its .sha256sum file"
+
+	# Check the exact copy we extract and match the official one-line checksum.
+	unpack="$(mktemp -d "$HOME/.containerd-unpack-XXXXXXXX")"
+	cp -- "$archive" "$unpack/$release"
+	(cd "$unpack" && sha256sum "$release") >"$ARTIFACT_DIR/containerd-archive.sha256"
+	cmp -s -- "$archive.sha256sum" "$ARTIFACT_DIR/containerd-archive.sha256" ||
+		k8s_containerd_block "checksum or release name mismatch for $release"
+	tar -xzf "$unpack/$release" -C "$unpack" bin/containerd bin/containerd-shim-runc-v2 bin/ctr
+
+	# On a repeat run compare the installed files without staging replacements.
+	if [[ "$previous" != "$target" ]]; then
+		stage="$(sudo mktemp -d "$bin/.containerd-stage-XXXXXXXX")"
+		sudo install -o root -g root -m 0755 "$unpack/bin/"{containerd,containerd-shim-runc-v2,ctr} "$stage/"
+	fi
+	for file in "${files[@]}"; do
+		sudo cmp -s "$unpack/bin/$file" "${stage:-$bin}/$file" ||
+			k8s_containerd_block "$file differs from the verified release"
+	done
 }
 
 # Verify the live runtime independently of writing the evidence files.
@@ -1076,7 +1077,8 @@ k8s_containerd_rollback() {
 k8s_containerd_finish() {
 	local rc="$1" file
 	trap - EXIT
-	trap '' HUP INT TERM
+	# A closed output pipe must not interrupt rollback while logging the failure.
+	trap '' HUP INT TERM PIPE
 	set +e
 	if [[ "$rc" != 0 && "$CHECK_BLOCK" == 0 ]]; then
 		note_block "$step failed or was interrupted"
@@ -1105,35 +1107,34 @@ k8s_upgrade_containerd() (
 	set -e
 	bin=/usr/local/bin
 	files=(containerd containerd-shim-runc-v2 ctr)
-	target=2.0.12
+	target="$CONTAINERD_VERSION"
 	backup="" stage="" unpack=""
 	recovery=""
 	step="containerd preflight"
 	trap 'k8s_containerd_finish "$?"' EXIT
-	trap 'exit 2' HUP INT TERM
+	trap 'exit 2' HUP INT TERM PIPE
 
 	# A directory lock survives atomic renames and covers other login users.
 	exec 9<"$bin"
 	flock -n 9 || k8s_containerd_block "cannot acquire the containerd upgrade lock on $bin"
 	k8s_containerd_check_host
-	k8s_version "$bin/containerd" "$ARTIFACT_DIR/containerd-before.txt"
-	previous="$(awk 'NR==1 {sub(/^v/, "", $3); print $3}' "$ARTIFACT_DIR/containerd-before.txt")"
+	previous="$(k8s_containerd_version "$bin" containerd-before.txt)"
 	if [[ ! "$previous" =~ ^2\.0\.(0|[1-9][0-9]*)$ ]] || ((${previous##*.} > ${target##*.})); then
 		k8s_containerd_block "expected containerd 2.0.x at or below $target, found $previous"
 	fi
 	k8s_containerd_runtime_ready "$previous" ||
 		k8s_containerd_block "services, ctr server, CRI version or runtime/network health did not match containerd $previous"
 	k8s_containerd_save_evidence before
+	step="containerd staging and checksum verification"
+	k8s_containerd_stage "$@"
 	if [[ "$previous" == "$target" ]]; then
-		k8s_containerd_verify_files "$bin" >"$ARTIFACT_DIR/containerd-installed.sha256" ||
-			k8s_containerd_block "reported version is $target but installed binaries failed verification. See containerd-installed.sha256"
 		note_pass "containerd $target already installed and healthy. Services left running."
 		exit 0
 	fi
-	info "Upgrading local containerd $previous to $target"
-	unpack="$(mktemp -d "$HOME/.containerd-unpack-XXXXXXXX")"
-	step="containerd staging and checksum verification"
-	k8s_containerd_stage "${1:-$HOME/containerd-$target-linux-amd64.tar.gz}"
+	[[ "$(k8s_containerd_version "$stage" containerd-staged-version.txt)" == "$target" ]] ||
+		k8s_containerd_block "staged containerd does not report $target"
+	sudo restorecon -n "$bin/containerd"
+	note_pass "verified the archive and all three binaries for containerd $previous to $target"
 	step="containerd backup"
 	k8s_containerd_backup
 
@@ -1146,7 +1147,6 @@ k8s_upgrade_containerd() (
 		sudo mv -fT "$stage/$file" "$bin/$file"
 		sudo restorecon "$bin/$file"
 	done
-	k8s_containerd_verify_files "$bin"
 	step="starting services and verifying containerd $target"
 	k8s_containerd_start "$target"
 	recovery=""
