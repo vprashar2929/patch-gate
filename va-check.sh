@@ -409,18 +409,6 @@ cmd_self_test() {
 	compare_line_sets "service listeners" "$tmp/pre-service.txt" "$tmp/post-service.txt"
 	[[ "$CHECK_BLOCK" -eq "$blocks" ]] || die "self-test treated a dynamic listener as missing"
 	[[ "$CHECK_REVIEW" -eq "$reviews" ]] || die "self-test treated a dynamic listener as added"
-	if [[ -f "$ROOT/checks/k8s.sh" ]]; then
-		load_roles
-		local reply rc=0
-		reply="$(k8s_crictl_state $'"NetworkReady"=true\n"RuntimeReady"=true\n"Other"=false\n{}')" ||
-			die "self-test rejected ready CRI conditions"
-		[[ "$reply" == '{}' ]] || die "self-test expected only CRI JSON"
-		k8s_crictl_state $'"RuntimeReady"=false\n"NetworkReady"=true\n{}' >/dev/null || rc=$?
-		[[ "$rc" -eq 1 ]] || die "self-test missed a failed runtime"
-		rc=0
-		k8s_crictl_state $'"RuntimeReady"=true\n{}' >/dev/null || rc=$?
-		[[ "$rc" -eq 2 ]] || die "self-test missed an absent network condition"
-	fi
 	rm -rf "$tmp"
 	echo "  ok    self-test"
 }

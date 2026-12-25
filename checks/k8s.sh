@@ -34,6 +34,7 @@ k8s_unit() {
 
 # Ask crictl to pair each condition with its own boolean, regardless of JSON
 # field order. Keep the full JSON from the same response as the only stdout.
+# Return 0 for ready, 1 for explicitly false and 2 for unknown.
 k8s_crictl_info() {
 	local crictl="$1" reply
 	shift
@@ -45,11 +46,6 @@ k8s_crictl_info() {
 {{end}}
 {{json .}}'
 	reply="$(sudo "$crictl" "$@" info -o go-template --template "$format")" || return 2
-	k8s_crictl_state "$reply"
-}
-
-# Return 0 for ready, 1 for explicitly false and 2 for unknown.
-k8s_crictl_state() {
 	awk '
 		/^"RuntimeReady"=true$/ { runtime=1 }
 		/^"NetworkReady"=true$/ { network=1 }
@@ -59,7 +55,7 @@ k8s_crictl_state() {
 			if (bad) exit 1
 			if (!(runtime && network && info)) exit 2
 		}
-	' <<<"$1"
+	' <<<"$reply"
 }
 
 k8s_crictl() {

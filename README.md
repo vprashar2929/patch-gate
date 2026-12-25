@@ -54,4 +54,4 @@ before moving to the next host.
 ## Development
 
 `make tools` installs ShellCheck and shfmt. `make lint` runs the CI checks.
-`make fmt` formats the scripts. `./va-check.sh self-test` runs offline checks.
+`make fmt` formats the scripts.
