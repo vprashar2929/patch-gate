@@ -60,6 +60,11 @@ Verify replication and application writes.
 
 ## Kubernetes
 
+Local readiness checks use `crictl info` with its built-in Go template and
+`json` function. If the check cannot confirm both `RuntimeReady` and
+`NetworkReady`, `upgrade-containerd` blocks. For `pre` and `post`, an explicit
+false value blocks and missing evidence triggers review.
+
 Run `prepare` and `resume` **from a control-plane node**. Set `NODE` to the
 target's Kubernetes name.
 
@@ -92,6 +97,44 @@ Both commands check node readiness, Pending pods and Deployment availability
 cluster-wide. A missing target blocks immediately. Recovery checks retry for
 up to three minutes. Outstanding issues and failed queries trigger REVIEW
 without reversing the drain or uncordon.
+
+### Upgrade standalone containerd
+
+After a successful drain and workload review, run this **on the drained
+node** as your login user before the manual reboot. Use the same node name
+as for `prepare`.
+
+```bash
+./va-check.sh upgrade-containerd --node worker-1.example --confirm-drained
+```
+
+`--confirm-drained` records your confirmation. The command compares the first
+DNS label with the local short hostname and checks the cordon when
+`/etc/kubernetes/admin.conf` is available. Workers usually lack that file.
+
+This upgrades standalone 2.0.x installs in `/usr/local/bin` to 2.0.12.
+Place both files from the [Linux amd64 release](https://github.com/containerd/containerd/releases/tag/v2.0.12)
+in your home directory. For another directory, pass the archive path as the last argument.
+
+- `containerd-2.0.12-linux-amd64.tar.gz`
+- `containerd-2.0.12-linux-amd64.tar.gz.sha256sum`
+
+Verify the checksum file independently against the approved release before use.
+The command trusts that file, checks the archive and compares all three binaries
+with the extracted files. Keep both files for repeat runs. A healthy node
+already running the exact release skips the backup and restart.
+
+The command backs up the binaries, configuration and unit under `/root`.
+It stops kubelet and containerd, replaces `containerd`, `containerd-shim-runc-v2`
+and `ctr`, restores SELinux labels, then starts containerd and kubelet.
+The artifact records the backup path in `containerd-backup-path.txt` and
+the running versions in `after-ctr.txt` and `after-crictl.txt`.
+
+A failed replacement, restart or runtime check triggers recovery. Recovery
+restarts both services independently of network readiness and artifact writes.
+On BLOCK, keep the node cordoned and verify the running version and service
+health before retrying. After reboot, `post` flags the version change for
+REVIEW. Confirm the version and node readiness before `resume`.
 
 ## HAProxy and Keepalived
 

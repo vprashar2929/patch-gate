@@ -32,7 +32,7 @@ Each run saves its findings in `results.tsv`.
 Complete the pre-upgrade steps for each matching role.
 
 - [Redis failover](docs/README.md#redis-cluster)
-- [Kubernetes drain](docs/README.md#kubernetes)
+- [Kubernetes drain and optional containerd upgrade](docs/README.md#kubernetes)
 - [HAProxy handover](docs/README.md#haproxy-and-keepalived)
 - [GitLab backup](docs/README.md#gitlab)
 

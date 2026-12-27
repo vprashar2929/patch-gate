@@ -269,7 +269,7 @@ summary_exit() {
 	printf '  Artifact  %s\n\n' "$ARTIFACT_DIR"
 	if [[ "$CHECK_BLOCK" -gt 0 ]]; then
 		case "$VA_PHASE" in
-		post | resume) err "Exit 2. Verify recovery before moving to the next host." ;;
+		post | resume | upgrade-containerd) err "Exit 2. Verify recovery before moving to the next host." ;;
 		*) err "Exit 2. Resolve the failed checks before starting dnf." ;;
 		esac
 		return 2

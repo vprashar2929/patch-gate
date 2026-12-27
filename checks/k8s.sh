@@ -32,50 +32,47 @@ k8s_unit() {
 	fi
 }
 
-# crictl info pretty-prints JSON, so "type" and "status" are on different lines.
-# ready, false, or missing.
-k8s_crictl_state() {
+# Ask crictl to pair each condition with its own boolean, regardless of JSON
+# field order. Keep the full JSON from the same response as the only stdout.
+# Return 0 for ready, 1 for explicitly false and 2 for unknown.
+k8s_crictl_info() {
+	local crictl="$1" reply
+	shift
+	local format='{{with index . "status"}}
+{{range .conditions}}{{printf "%q=%t\n" .type .status}}{{end}}
+{{else}}
+"RuntimeReady"={{printf "%t" (index . "runtimeReady")}}
+"NetworkReady"={{printf "%t" (index . "networkReady")}}
+{{end}}
+{{json .}}'
+	reply="$(sudo "$crictl" "$@" info -o go-template --template "$format")" || return 2
 	awk '
-		/"type": "RuntimeReady"/ {
-			kind = "runtime"
-			if ($0 ~ /"status": true/) { ok["runtime"] = 1; kind = "" }
-			else if ($0 ~ /"status": false/) { bad["runtime"] = 1; kind = "" }
-		}
-		/"type": "NetworkReady"/ {
-			kind = "network"
-			if ($0 ~ /"status": true/) { ok["network"] = 1; kind = "" }
-			else if ($0 ~ /"status": false/) { bad["network"] = 1; kind = "" }
-		}
-		/"runtimeReady": true/ { ok["runtime"] = 1; kind = "" }
-		/"networkReady": true/ { ok["network"] = 1; kind = "" }
-		kind != "" && /"status": true/ { ok[kind] = 1; kind = "" }
-		kind != "" && /"status": false/ { bad[kind] = 1; kind = "" }
+		/^"RuntimeReady"=true$/ { runtime=1 }
+		/^"NetworkReady"=true$/ { network=1 }
+		/^"(RuntimeReady|NetworkReady)"=false$/ { bad=1 }
+		/^[{].*[}]$/ { print; info=1 }
 		END {
-			if (bad["runtime"] || bad["network"]) exit 1
-			if (ok["runtime"] && ok["network"]) exit 0
-			exit 2
+			if (bad) exit 1
+			if (!(runtime && network && info)) exit 2
 		}
-	' "$1"
+	' <<<"$reply"
 }
 
 k8s_crictl() {
-	local state
+	local state=0
 	if [[ ! -x /usr/local/bin/crictl ]]; then
 		note_review "crictl is not installed at /usr/local/bin/crictl"
 		return 0
 	fi
-	if ! sudo /usr/local/bin/crictl info >"$ARTIFACT_DIR/crictl-info.txt" 2>"$ARTIFACT_DIR/crictl-info.err"; then
+	k8s_crictl_info /usr/local/bin/crictl >"$ARTIFACT_DIR/crictl-info.txt" 2>"$ARTIFACT_DIR/crictl-info.err" || state=$?
+	if [[ ! -s "$ARTIFACT_DIR/crictl-info.txt" ]]; then
 		note_review "crictl info failed"
-		return 0
-	fi
-	k8s_crictl_state "$ARTIFACT_DIR/crictl-info.txt"
-	state=$?
-	if [[ "$state" -eq 0 ]]; then
+	elif [[ "$state" -eq 0 ]]; then
 		note_pass "containerd runtime and network are ready"
 	elif [[ "$state" -eq 1 ]]; then
 		note_block "containerd RuntimeReady or NetworkReady is false"
 	else
-		note_review "crictl info has no RuntimeReady and NetworkReady status"
+		note_review "crictl info is missing RuntimeReady or NetworkReady"
 	fi
 }
 
@@ -923,3 +920,238 @@ k8s_resume() {
 	note_pass "$K8S_NODE is uncordoned"
 	k8s_check_recovery
 }
+
+# sudo is NOEXEC, so tar runs unprivileged and each service/file operation
+# runs separately. Only the three runtime binaries go into /usr/local/bin.
+
+k8s_containerd_block() {
+	note_block "$*"
+	exit 2
+}
+
+k8s_containerd_check_host() {
+	local host file owner status pid
+	host="$(hostname -s)"
+	[[ "$host" == "${TARGET_NODE%%.*}" ]] ||
+		k8s_containerd_block "local host $host does not match drained node $TARGET_NODE"
+	[[ "$(uname -sm)" == "Linux x86_64" ]] || k8s_containerd_block "this release requires Linux x86_64"
+	k8s_matches || k8s_containerd_block "kubelet.service is not installed"
+	[[ "$(unit_exec_path containerd)" == "$bin/containerd" ]] ||
+		k8s_containerd_block "containerd.service must run $bin/containerd"
+	[[ "$(systemctl show containerd -p KillMode --value)" == process ]] ||
+		k8s_containerd_block "expected KillMode=process to preserve running shims"
+	sudo_ensure || k8s_containerd_block "sudo authentication failed"
+	pid="$(systemctl show containerd -p MainPID --value)"
+	[[ "$pid" =~ ^[1-9][0-9]*$ && "$(sudo readlink "/proc/$pid/exe")" == "$bin/containerd" ]] ||
+		k8s_containerd_block "the running containerd executable differs from $bin/containerd"
+	if sudo /usr/bin/test -r /etc/kubernetes/admin.conf; then
+		k8s_resolve_node "$TARGET_NODE" || exit 2
+		[[ "$(k8s_unschedulable "$K8S_NODE")" == true ]] ||
+			k8s_containerd_block "could not verify that $K8S_NODE is cordoned"
+	fi
+	note_pass "operator confirmed drain and workload recovery for $TARGET_NODE"
+	for file in "${files[@]}"; do
+		[[ -f "$bin/$file" && -x "$bin/$file" && ! -L "$bin/$file" ]] ||
+			k8s_containerd_block "expected a regular executable at $bin/$file"
+		status=0
+		owner="$(LC_ALL=C rpm -qf "$bin/$file" 2>&1)" || status=$?
+		[[ "$status" == 1 && "$owner" == "file $bin/$file is not owned by any package" ]] ||
+			k8s_containerd_block "cannot confirm standalone binary $file: $owner"
+	done
+}
+
+k8s_containerd_version() {
+	k8s_version "$1/containerd" "$ARTIFACT_DIR/$2" || return 1
+	awk 'NR==1 {sub(/^v/, "", $3); print $3}' "$ARTIFACT_DIR/$2"
+}
+
+k8s_containerd_backup() {
+	local file
+	backup="$(sudo mktemp -d /root/containerd-backup-XXXXXXXX)"
+	info "Recovery copies: $backup"
+	write_artifact containerd-backup-path.txt "$backup"
+	for file in "${files[@]}"; do
+		sudo cp -a "$bin/$file" "$backup/"
+		sudo cmp "$bin/$file" "$backup/$file"
+		# Keep a verified recovery copy on the same filesystem for atomic rename.
+		sudo cp -a "$backup/$file" "$stage/$file.old"
+	done
+	sudo cp -a /etc/containerd "$backup/config"
+	sudo diff -qr /etc/containerd "$backup/config"
+	sudo systemctl cat containerd --no-pager >"$unpack/containerd.service.txt"
+	sudo install -m 0600 "$unpack/containerd.service.txt" "$backup/containerd.service.txt"
+	note_pass "verified binary and configuration backup in $backup"
+}
+
+k8s_containerd_stage() {
+	local release="containerd-$target-linux-amd64.tar.gz" file
+	local archive="${1:-$HOME/$release}"
+	[[ -f "$archive" && -f "$archive.sha256sum" ]] ||
+		k8s_containerd_block "need $archive and its .sha256sum file"
+
+	# Check the exact copy we extract and match the official one-line checksum.
+	unpack="$(mktemp -d "$HOME/.containerd-unpack-XXXXXXXX")"
+	cp -- "$archive" "$unpack/$release"
+	(cd "$unpack" && sha256sum "$release") >"$ARTIFACT_DIR/containerd-archive.sha256"
+	cmp -s -- "$archive.sha256sum" "$ARTIFACT_DIR/containerd-archive.sha256" ||
+		k8s_containerd_block "checksum or release name mismatch for $release"
+	tar -xzf "$unpack/$release" -C "$unpack" bin/containerd bin/containerd-shim-runc-v2 bin/ctr
+
+	# On a repeat run compare the installed files without staging replacements.
+	if [[ "$previous" != "$target" ]]; then
+		stage="$(sudo mktemp -d "$bin/.containerd-stage-XXXXXXXX")"
+		sudo install -o root -g root -m 0755 "$unpack/bin/"{containerd,containerd-shim-runc-v2,ctr} "$stage/"
+	fi
+	for file in "${files[@]}"; do
+		sudo cmp -s "$unpack/bin/$file" "${stage:-$bin}/$file" ||
+			k8s_containerd_block "$file differs from the verified release"
+	done
+}
+
+# Verify the live runtime independently of writing the evidence files.
+k8s_containerd_runtime_ready() {
+	local expected="$1" socket=/run/containerd/containerd.sock
+	unit_active containerd || return 1
+	unit_active kubelet || return 1
+	ctr_version="$(sudo "$bin/ctr" --address "$socket" --timeout 5s version)" || return 1
+	awk -v v="$expected" '
+		/^Server:/ { server=1 }
+		server && $1=="Version:" { sub(/^v/, "", $2); ok=($2==v) }
+		END { exit !ok }
+	' <<<"$ctr_version" || return 1
+	cri_version="$(sudo "$bin/crictl" --runtime-endpoint "unix://$socket" version)" || return 1
+	awk -v v="$expected" '
+		$1=="RuntimeName:" { name=$2 }
+		$1=="RuntimeVersion:" { sub(/^v/, "", $2); version=$2 }
+		END { exit !(name=="containerd" && version==v) }
+	' <<<"$cri_version" || return 1
+	cri_info="$(k8s_crictl_info "$bin/crictl" --runtime-endpoint "unix://$socket")"
+}
+
+k8s_containerd_save_evidence() {
+	write_artifact "$1-ctr.txt" "$ctr_version"
+	write_artifact "$1-crictl.txt" "$cri_version"
+	write_artifact "$1-info.txt" "$cri_info"
+}
+
+k8s_containerd_stop() {
+	local unit state
+	for unit in kubelet containerd; do
+		sudo systemctl stop "$unit" || return 1
+		state="$(systemctl show "$unit" -p ActiveState --value)" || return 1
+		[[ "$state" == inactive || "$state" == failed ]] || return 1
+		[[ "$(systemctl show "$unit" -p MainPID --value)" == 0 ]] || return 1
+		# Stopping an already failed unit can leave its start limit in effect.
+		if [[ "$state" == failed ]]; then
+			sudo systemctl reset-failed "$unit" || warn "could not reset $unit failure state"
+		fi
+	done
+}
+
+# Recovery must be able to restart both services even when evidence storage
+# is full or the network plugin is still initializing.
+k8s_containerd_start() {
+	local expected="$1" attempt
+	sudo systemctl start containerd || return 1
+	sudo systemctl start kubelet || return 1
+	for attempt in {1..10}; do
+		k8s_containerd_runtime_ready "$expected" && return 0
+		[[ "$attempt" == 10 ]] || sleep 2
+	done
+	return 1
+}
+
+k8s_containerd_rollback() {
+	local file failed=0
+	info "Restoring containerd $previous. Keep this node cordoned."
+	if [[ "$recovery" == restore ]]; then
+		k8s_containerd_stop || return 1
+		for file in "${files[@]}"; do
+			sudo mv -fT "$stage/$file.old" "$bin/$file" || failed=1
+		done
+		[[ "$failed" == 0 ]] || return 1
+	fi
+	k8s_containerd_start "$previous"
+}
+
+k8s_containerd_finish() {
+	local rc="$1" file
+	trap - EXIT
+	# A closed output pipe must not interrupt rollback while logging the failure.
+	trap '' HUP INT TERM PIPE
+	set +e
+	if [[ "$rc" != 0 && "$CHECK_BLOCK" == 0 ]]; then
+		note_block "$step failed or was interrupted"
+	fi
+	if [[ -n "$recovery" ]]; then
+		if k8s_containerd_rollback; then
+			note_pass "containerd $previous binaries in place. Both services are active and CRI is ready."
+		else
+			note_block "could not verify recovery. Keep the node cordoned. Backup: $backup. Staging: $stage"
+			stage=""
+		fi
+	fi
+	if [[ -n "$stage" ]]; then
+		for file in "${files[@]}"; do
+			sudo rm -f "$stage/$file" "$stage/$file.old"
+		done
+		sudo rmdir "$stage" || note_review "check remaining staging files in $stage"
+	fi
+	[[ -z "$unpack" ]] || rm -rf -- "$unpack"
+	summary_exit
+	exit $?
+}
+
+# Keep the lock, signal handlers and strict error handling local to this action.
+k8s_upgrade_containerd() (
+	set -e
+	bin=/usr/local/bin
+	files=(containerd containerd-shim-runc-v2 ctr)
+	target="$CONTAINERD_VERSION"
+	backup="" stage="" unpack=""
+	recovery=""
+	step="containerd preflight"
+	trap 'k8s_containerd_finish "$?"' EXIT
+	trap 'exit 2' HUP INT TERM PIPE
+
+	# A directory lock survives atomic renames and covers other login users.
+	exec 9<"$bin"
+	flock -n 9 || k8s_containerd_block "cannot acquire the containerd upgrade lock on $bin"
+	k8s_containerd_check_host
+	previous="$(k8s_containerd_version "$bin" containerd-before.txt)"
+	if [[ ! "$previous" =~ ^2\.0\.(0|[1-9][0-9]*)$ ]] || ((${previous##*.} > ${target##*.})); then
+		k8s_containerd_block "expected containerd 2.0.x at or below $target, found $previous"
+	fi
+	k8s_containerd_runtime_ready "$previous" ||
+		k8s_containerd_block "services, ctr server, CRI version or runtime/network health did not match containerd $previous"
+	k8s_containerd_save_evidence before
+	step="containerd staging and checksum verification"
+	k8s_containerd_stage "$@"
+	if [[ "$previous" == "$target" ]]; then
+		note_pass "containerd $target already installed and healthy. Services left running."
+		exit 0
+	fi
+	[[ "$(k8s_containerd_version "$stage" containerd-staged-version.txt)" == "$target" ]] ||
+		k8s_containerd_block "staged containerd does not report $target"
+	sudo restorecon -n "$bin/containerd"
+	note_pass "verified the archive and all three binaries for containerd $previous to $target"
+	step="containerd backup"
+	k8s_containerd_backup
+
+	step="stopping kubelet and containerd"
+	recovery=restart
+	k8s_containerd_stop
+	step="containerd binary replacement"
+	recovery=restore
+	for file in "${files[@]}"; do
+		sudo mv -fT "$stage/$file" "$bin/$file"
+		sudo restorecon "$bin/$file"
+	done
+	step="starting services and verifying containerd $target"
+	k8s_containerd_start "$target"
+	recovery=""
+	step="saving evidence for the healthy containerd $target runtime"
+	k8s_version "$bin/containerd" "$ARTIFACT_DIR/containerd-version.txt"
+	k8s_containerd_save_evidence after
+	note_pass "containerd $target installed and running, kubelet active, runtime and network ready"
+)
