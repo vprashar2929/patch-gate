@@ -211,6 +211,7 @@ k8s_etcd() {
 		return 0
 	fi
 	local ca cert key urls url client_cert client_key why dir cfg
+	local -a K8S_ETCD_ARGS
 	k8s_etcd_collect
 	ca="$(k8s_etcd_field trusted-ca-file ETCD_TRUSTED_CA_FILE ca)"
 	cert="$(k8s_etcd_field cert-file ETCD_CERT_FILE cert)"
@@ -250,11 +251,11 @@ k8s_etcd() {
 	while IFS= read -r url; do
 		url="${url//[[:space:]]/}"
 		[[ "$url" == http://* || "$url" == https://* ]] || continue
-		if sudo /usr/local/bin/etcdctl \
-			--endpoints="$url" --cacert="$ca" --cert="$client_cert" --key="$client_key" \
-			endpoint health >"$ARTIFACT_DIR/etcd-health.txt" 2>"$ARTIFACT_DIR/etcd-health.err" &&
+		K8S_ETCD_ARGS=(--endpoints="$url" --cacert="$ca" --cert="$client_cert" --key="$client_key")
+		if k8s_etcd_cmd endpoint health >"$ARTIFACT_DIR/etcd-health.txt" 2>"$ARTIFACT_DIR/etcd-health.err" &&
 			grep -q 'is healthy' "$ARTIFACT_DIR/etcd-health.txt"; then
 			note_pass "etcd endpoint $url is healthy"
+			k8s_etcd_cluster_health
 			return 0
 		fi
 	done < <(printf '%s\n' "$urls" | tr ',' '\n')
@@ -505,6 +506,15 @@ k8s_etcd_cmd() {
 	sudo /usr/local/bin/etcdctl "${K8S_ETCD_ARGS[@]}" "$@"
 }
 
+k8s_etcd_cluster_health() {
+	local out="$ARTIFACT_DIR/etcd-cluster-health.txt"
+	if ! k8s_etcd_cmd endpoint health --cluster >"$out" 2>"$ARTIFACT_DIR/etcd-cluster-health.err" || [[ ! -s "$out" ]]; then
+		note_block "etcd cluster health check failed. See etcd-cluster-health.txt and etcd-cluster-health.err"
+		return 1
+	fi
+	note_pass "all discovered etcd endpoints are healthy"
+}
+
 # Client URLs of voting members whose last status had no error.
 # etcdctl move-leader searches only the endpoints it was given, and it
 # stops if one of those endpoints fails. The local admin endpoint is not
@@ -566,6 +576,7 @@ k8s_prepare_master_etcd() {
 		note_block "could not read a healthy etcd client endpoint. $node was not drained."
 		return 1
 	fi
+	k8s_etcd_cluster_health || return 1
 	if ! k8s_etcd_cmd endpoint status --cluster -w table \
 		>"$ARTIFACT_DIR/etcd-status.txt" 2>"$ARTIFACT_DIR/etcd-status.err"; then
 		why="$(k8s_log_line "$ARTIFACT_DIR/etcd-status.err")"
