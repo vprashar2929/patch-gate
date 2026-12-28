@@ -255,7 +255,7 @@ k8s_etcd() {
 		if k8s_etcd_cmd endpoint health >"$ARTIFACT_DIR/etcd-health.txt" 2>"$ARTIFACT_DIR/etcd-health.err" &&
 			grep -q 'is healthy' "$ARTIFACT_DIR/etcd-health.txt"; then
 			note_pass "etcd endpoint $url is healthy"
-			k8s_etcd_cluster_health
+			k8s_etcd_cluster_health && k8s_etcd_leader_info "${urls//[[:space:]]/}"
 			return 0
 		fi
 	done < <(printf '%s\n' "$urls" | tr ',' '\n')
@@ -513,6 +513,25 @@ k8s_etcd_cluster_health() {
 		return 1
 	fi
 	note_pass "all discovered etcd endpoints are healthy"
+}
+
+k8s_etcd_leader_info() {
+	local status="$ARTIFACT_DIR/etcd-status.txt" summary=""
+	if k8s_etcd_cmd endpoint status --cluster -w table >"$status" 2>"$ARTIFACT_DIR/etcd-status.err"; then
+		# A loopback listener may differ from the advertised client URLs.
+		summary="$(k8s_etcd_status_fields "$status" | awk -F '\t' -v urls=",$1," '
+			$3 == "true" { leaders[$2] = 1; endpoint = $1 }
+			index(urls, "," $1 ",") {
+				if ($3 == "true") role = "leader"
+				else if ($4 == "true") role = "learner"
+				else if ($3 == "false" && $4 == "false") role = "follower"
+			}
+			END {
+				if (length(leaders) == 1) printf "%s (local role: %s)", endpoint, role ? role : "unknown"
+			}
+		')"
+	fi
+	info "etcd leader: ${summary:-unknown (see etcd-status.txt and etcd-status.err)}"
 }
 
 # Client URLs of voting members whose last status had no error.

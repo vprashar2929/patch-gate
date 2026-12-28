@@ -81,6 +81,8 @@ The drain still respects PodDisruptionBudgets.
 On etcd hosts, `pre` and `post` run `etcdctl endpoint health --cluster` after
 the local endpoint passes. A failed or empty cluster check blocks maintenance.
 See `etcd-cluster-health.txt` and `etcd-cluster-health.err` for details.
+After a successful check, `pre` and `post` display the leader endpoint and
+local role for reference. An unknown role or leader leaves the result unchanged.
 
 For a control-plane target, `prepare` checks that no other control-plane node
 is cordoned and repeats the cluster health check before taking an etcd
