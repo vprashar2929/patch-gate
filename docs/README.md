@@ -78,8 +78,15 @@ automatically. If `emptyDir` blocks the drain, review the listed pods. Rerun
 with `--delete-emptydir-data` only if all evicted pods can lose that data.
 The drain still respects PodDisruptionBudgets.
 
-For a control-plane target, `prepare` checks that no other control-plane
-node is cordoned, snapshots etcd and transfers leadership if needed.
+On etcd hosts, `pre` and `post` run `etcdctl endpoint health --cluster` after
+the local endpoint passes. A failed or empty cluster check blocks maintenance.
+See `etcd-cluster-health.txt` and `etcd-cluster-health.err` for details.
+After a successful check, `pre` and `post` display the leader endpoint and
+local role for reference. An unknown role or leader leaves the result unchanged.
+
+For a control-plane target, `prepare` checks that no other control-plane node
+is cordoned and repeats the cluster health check before taking an etcd
+snapshot and transferring leadership if needed.
 
 After draining, `prepare` blocks if the target loses its cordon. It flags
 remaining active pods for REVIEW, excluding DaemonSets and static mirror pods.
