@@ -34,7 +34,7 @@ Complete the pre-upgrade steps for each matching role.
 - [Redis failover](docs/README.md#redis-cluster)
 - [Kubernetes drain and optional containerd upgrade](docs/README.md#kubernetes)
 - [HAProxy handover](docs/README.md#haproxy-and-keepalived)
-- [GitLab backup](docs/README.md#gitlab)
+- [GitLab shutdown, backup and recovery](docs/README.md#gitlab)
 
 Other roles run health checks only. Run `dnf` and reboot manually.
 

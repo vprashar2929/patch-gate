@@ -13,7 +13,7 @@
 #   # dnf upgrade and reboot stay manual
 #   ./va-check.sh post ~/patch-gate/<directory printed by pre>
 #   ./va-check.sh resume
-# HAProxy prepare and resume also take the directory printed by pre.
+# HAProxy and GitLab prepare and resume take the directory printed by pre.
 
 set -u -o pipefail
 
@@ -59,6 +59,8 @@ Commands:
                   and move leadership first if needed
                   Redis: fail over when this node is a cluster master
                   HAProxy: mask keepalived and haproxy when this host holds a VIP
+                  GitLab: check Sidekiq and stop local application services
+                  before backup. Pause runners and external writes first
   upgrade-containerd
                   on the drained node, back up and replace the standalone
                   Linux amd64 runtime with $CONTAINERD_VERSION, then verify both services
@@ -71,9 +73,12 @@ Commands:
   resume          check Kubernetes node conditions, uncordon and verify recovery,
                   or unmask haproxy and keepalived
                   Redis is left on the role it has after reboot
+                  GitLab: start application services and wait for readiness
+                  after the GitLab upgrade, before OS patching
 
 The script does not run dnf and does not reboot.
 HAProxy prepare and resume require the pre artifact directory.
+GitLab prepare and resume require the pre artifact directory and --role gitlab.
 VIP ports come from the captured HAProxy listeners. For this client's MinIO HA
 setup, a captured VIP listener on port 9000 is checked as HTTPS MinIO with curl -k.
 VIP checks run from this host; peer services and unique ownership are not verified.
@@ -244,6 +249,9 @@ run_role_action() {
 		fn="${base}_matches"
 		declare -F "$fn" >/dev/null || die "incomplete role file: $f"
 		if "$fn"; then
+			if [[ "$base" == gitlab && "$action" != backup && (-z "$ONLY_ROLES" || -z "$PRE_DIR") ]]; then
+				note_block "GitLab $action requires the pre artifact directory and --role gitlab"
+			fi
 			if [[ "$base" == k8s && -z "$TARGET_NODE" ]]; then
 				note_block "Kubernetes requires --node. Run ./va-check.sh $action --node <node> on a master."
 			fi
