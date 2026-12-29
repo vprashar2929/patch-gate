@@ -169,6 +169,15 @@ and checks the original listeners.
 
 ## GitLab
 
+`pre` and `post` report the installed EE or CE RPM and the running local
+PostgreSQL version. Compare them with the approved versions for this host.
+
+Both phases block on unapplied schema migrations or failed background migrations.
+Other unfinished background migrations block `pre` and trigger REVIEW after
+reboot. Let them finish before another upgrade. Check `gitlab-migrations.txt`
+and `gitlab-background-migrations.txt` for details. If a command fails or its
+output is unclear, verify the result manually before proceeding.
+
 Check free space for the full backup. The script requires 2 GiB on `/var`,
 but the archives may need more.
 

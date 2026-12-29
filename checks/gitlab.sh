@@ -21,6 +21,12 @@ gitlab_matches() {
 }
 
 gitlab_collect() {
+	gitlab_services
+	gitlab_versions
+	gitlab_migrations
+}
+
+gitlab_services() {
 	local sv="/opt/gitlab/embedded/bin/sv"
 	local name down=""
 	if unit_loaded gitlab-runsvdir.service; then
@@ -68,6 +74,66 @@ gitlab_collect() {
 	else
 		why="$(head -n 1 "$ARTIFACT_DIR/gitlab-ready.err" 2>/dev/null || true)"
 		note_review "gitlab readiness returned ${code:-empty}${why:+: $why}"
+	fi
+}
+
+gitlab_versions() {
+	local version
+	if { version="$(rpm -q gitlab-ee)" || version="$(rpm -q gitlab-ce)"; } 2>"$ARTIFACT_DIR/gitlab-version.err" &&
+		[[ "$version" =~ ^gitlab-(ee|ce)-[0-9] ]] && write_artifact gitlab-version.txt "$version"; then
+		note_pass "GitLab package $version"
+	else
+		note_review "could not identify the installed GitLab EE or CE package"
+	fi
+
+	# Ask the running server. The packaged binary can be newer until restart.
+	if version="$(timeout 30 sudo -u gitlab-psql /opt/gitlab/embedded/bin/psql -XAtw \
+		-h /var/opt/gitlab/postgresql -p 5432 -d postgres -c 'SHOW server_version' \
+		2>"$ARTIFACT_DIR/gitlab-postgresql-version.err")" &&
+		[[ "$version" =~ ^[0-9]+\.[0-9]+ ]] && write_artifact gitlab-postgresql-version.txt "$version"; then
+		note_pass "GitLab PostgreSQL running $version"
+	else
+		note_review "could not read the running GitLab PostgreSQL version. See gitlab-postgresql-version.err"
+	fi
+}
+
+gitlab_migrations() {
+	local rake=/opt/gitlab/bin/gitlab-rake pending
+	local schema="$ARTIFACT_DIR/gitlab-migrations" bg="$ARTIFACT_DIR/gitlab-background-migrations"
+	if ! timeout 180 sudo "$rake" db:migrate:status >"$schema.txt" 2>"$schema.err"; then
+		note_review "could not check GitLab schema migrations. See gitlab-migrations.err"
+	elif grep -Eq '^[[:space:]]*down([[:space:]]|$)' "$schema.txt"; then
+		note_block "GitLab has unapplied schema migrations. See gitlab-migrations.txt"
+	elif awk '$2 ~ /^[0-9]+$/ { rows++; if ($1 != "up") bad=1 } END { exit (!rows || bad) }' "$schema.txt"; then
+		note_pass "GitLab schema migrations are up"
+	else
+		note_review "unrecognized GitLab schema migration status. See gitlab-migrations.txt"
+	fi
+
+	if ! timeout 180 sudo "$rake" gitlab:background_migrations:list >"$bg.txt" 2>"$bg.err"; then
+		note_review "could not check GitLab background migrations. See gitlab-background-migrations.err"
+	elif ! pending="$(awk -F '[[:space:]]*[|][[:space:]]*' '
+		$1 == "id" && $4 == "status" { header=1; next }
+		/^[-|]+$/ || /^[[:space:]]*$/ { next }
+		NF != 5 || $1 !~ /_[0-9]+$/ || !$4 { bad=1; next }
+		{ rows++ }
+		$4 == "failed" { failed=$1 }
+		$4 != "finished" && $4 != "finalized" { pending++ }
+		END {
+			if (failed) print "failed " failed
+			else if (bad || !header || !rows) exit 1
+			else print pending+0
+		}
+	' "$bg.txt")"; then
+		note_review "unrecognized GitLab background migration status. See gitlab-background-migrations.txt"
+	elif [[ "$pending" == 0 ]]; then
+		note_pass "GitLab background migrations are complete"
+	elif [[ "$pending" == failed* ]]; then
+		note_block "GitLab background migration ${pending#failed } failed. See gitlab-background-migrations.txt"
+	elif [[ "$VA_PHASE" == pre ]]; then
+		note_block "Unfinished GitLab background migrations ($pending). See gitlab-background-migrations.txt"
+	else
+		note_review "Unfinished GitLab background migrations ($pending). See gitlab-background-migrations.txt"
 	fi
 }
 
