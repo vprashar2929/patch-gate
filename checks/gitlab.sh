@@ -98,21 +98,23 @@ gitlab_versions() {
 }
 
 gitlab_migrations() {
-	local rake=/opt/gitlab/bin/gitlab-rake pending
+	local rake=/opt/gitlab/bin/gitlab-rake pending schema_rc=0 bg_rc=0
 	local schema="$ARTIFACT_DIR/gitlab-migrations" bg="$ARTIFACT_DIR/gitlab-background-migrations"
-	if ! timeout 180 sudo "$rake" db:migrate:status >"$schema.txt" 2>"$schema.err"; then
-		note_review "could not check GitLab schema migrations. See gitlab-migrations.err"
-	elif grep -Eq '^[[:space:]]*down([[:space:]]|$)' "$schema.txt"; then
+
+	# Partial output can prove a migration is unfinished, but cannot prove success.
+	timeout 180 sudo "$rake" db:migrate:status >"$schema.txt" 2>"$schema.err" || schema_rc=$?
+	if grep -Eq '^[[:space:]]*down([[:space:]]|$)' "$schema.txt"; then
 		note_block "GitLab has unapplied schema migrations. See gitlab-migrations.txt"
+	elif ((schema_rc)); then
+		note_review "could not check GitLab schema migrations. See gitlab-migrations.err"
 	elif awk '$2 ~ /^[0-9]+$/ { rows++; if ($1 != "up") bad=1 } END { exit (!rows || bad) }' "$schema.txt"; then
 		note_pass "GitLab schema migrations are up"
 	else
 		note_review "unrecognized GitLab schema migration status. See gitlab-migrations.txt"
 	fi
 
-	if ! timeout 180 sudo "$rake" gitlab:background_migrations:list >"$bg.txt" 2>"$bg.err"; then
-		note_review "could not check GitLab background migrations. See gitlab-background-migrations.err"
-	elif ! pending="$(awk -F '[[:space:]]*[|][[:space:]]*' '
+	timeout 180 sudo "$rake" gitlab:background_migrations:list >"$bg.txt" 2>"$bg.err" || bg_rc=$?
+	pending="$(awk -F '[[:space:]]*[|][[:space:]]*' '
 		$1 == "id" && $4 == "status" { header=1; next }
 		/^[-|]+$/ || /^[[:space:]]*$/ { next }
 		NF != 5 || $1 !~ /_[0-9]+$/ || !$4 { bad=1; next }
@@ -121,17 +123,20 @@ gitlab_migrations() {
 		$4 != "finished" && $4 != "finalized" { pending++ }
 		END {
 			if (failed) print "failed " failed
-			else if (bad || !header || !rows) exit 1
-			else print pending+0
+			else if (pending) print pending
+			else if (header && rows && !bad) print 0
 		}
-	' "$bg.txt")"; then
+	' "$bg.txt")" || pending=""
+	if [[ "$pending" == failed* ]]; then
+		note_block "GitLab background migration ${pending#failed } failed. See gitlab-background-migrations.txt"
+	elif [[ "$VA_PHASE" == pre && "$pending" =~ ^[1-9] ]]; then
+		note_block "Unfinished GitLab background migrations ($pending). See gitlab-background-migrations.txt"
+	elif ((bg_rc)); then
+		note_review "could not check GitLab background migrations. See gitlab-background-migrations.err"
+	elif [[ -z "$pending" ]]; then
 		note_review "unrecognized GitLab background migration status. See gitlab-background-migrations.txt"
 	elif [[ "$pending" == 0 ]]; then
 		note_pass "GitLab background migrations are complete"
-	elif [[ "$pending" == failed* ]]; then
-		note_block "GitLab background migration ${pending#failed } failed. See gitlab-background-migrations.txt"
-	elif [[ "$VA_PHASE" == pre ]]; then
-		note_block "Unfinished GitLab background migrations ($pending). See gitlab-background-migrations.txt"
 	else
 		note_review "Unfinished GitLab background migrations ($pending). See gitlab-background-migrations.txt"
 	fi
