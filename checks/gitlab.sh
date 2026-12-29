@@ -57,24 +57,39 @@ gitlab_services() {
 	else
 		note_pass "gitlab services are run"
 	fi
+	gitlab_readiness
+}
+
+gitlab_readiness() {
 	local socket="/var/opt/gitlab/gitlab-workhorse/sockets/socket"
-	local code why
+	local code why message deadline=$((SECONDS + 120))
 	printf '%s\n' "http://localhost/-/readiness?all=1" >"$ARTIFACT_DIR/gitlab-url.txt"
-	if ! sudo test -S "$socket"; then
-		note_review "gitlab workhorse socket is missing at $socket"
-		return 0
-	fi
-	code="$(sudo curl --noproxy '*' --unix-socket "$socket" -sS -o /dev/null -w '%{http_code}' \
-		--connect-timeout 5 --max-time 20 \
-		'http://localhost/-/readiness?all=1' \
-		2>"$ARTIFACT_DIR/gitlab-ready.err" || true)"
-	printf '%s\n' "$code" >"$ARTIFACT_DIR/gitlab-ready.code"
-	if [[ "$code" == "200" ]]; then
-		note_pass "gitlab readiness returned 200"
-	else
-		why="$(head -n 1 "$ARTIFACT_DIR/gitlab-ready.err" 2>/dev/null || true)"
-		note_review "gitlab readiness returned ${code:-empty}${why:+: $why}"
-	fi
+	while true; do
+		if sudo test -S "$socket"; then
+			code="$(sudo curl --noproxy '*' --unix-socket "$socket" -sS -o /dev/null -w '%{http_code}' \
+				--connect-timeout 5 --max-time 20 \
+				'http://localhost/-/readiness?all=1' \
+				2>"$ARTIFACT_DIR/gitlab-ready.err")" || code=""
+			printf '%s\n' "$code" >"$ARTIFACT_DIR/gitlab-ready.code"
+			if [[ "$code" == "200" ]]; then
+				note_pass "gitlab readiness returned 200"
+				return 0
+			fi
+			why="$(head -n 1 "$ARTIFACT_DIR/gitlab-ready.err" 2>/dev/null || true)"
+			message="gitlab readiness returned ${code:-empty}${why:+: $why}"
+		else
+			message="gitlab workhorse socket is missing at $socket"
+		fi
+		if [[ "$VA_PHASE" != resume ]]; then
+			note_review "$message"
+			return 0
+		fi
+		if ((SECONDS >= deadline)); then
+			note_block "$message"
+			return 0
+		fi
+		sleep 5
+	done
 }
 
 gitlab_versions() {
@@ -356,7 +371,7 @@ gitlab_backup_application() {
 
 # Three copies: registry dump, config tar, then the application tar.
 # A failed step does not skip the rest.
-# Puma and Sidekiq stay up. The application copy is not wrapped in a timeout.
+# Backup leaves service state alone. The application copy has no timeout.
 gitlab_backup() {
 	local id free
 	id="va-$(hostname -s)-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -383,3 +398,91 @@ gitlab_backup() {
 
 gitlab_pre() { gitlab_collect; }
 gitlab_post() { gitlab_collect; }
+
+# Single-node Linux package. Never take service names from an artifact.
+GITLAB_APPS=(nginx gitlab-workhorse gitlab-kas puma registry sidekiq)
+GITLAB_DEPS=(postgresql redis gitaly)
+
+gitlab_require_state() {
+	local expected="$1" name state
+	shift
+	for name in "$@"; do
+		if ! state="$(sudo /opt/gitlab/embedded/bin/sv status "/opt/gitlab/service/$name")" ||
+			[[ "$state" != "$expected: /opt/gitlab/service/$name:"* || "${state%%;*}" == *", want "* ]]; then
+			note_block "GitLab expected $name $expected, got ${state:-no status}"
+		fi
+		printf '%s\n' "$state" >>"$ARTIFACT_DIR/gitlab-sv.txt"
+	done
+	((CHECK_BLOCK == 0))
+}
+
+gitlab_maintenance_baseline() {
+	local name
+	if ! grep -Fxq gitlab "$PRE_DIR/roles.txt"; then
+		note_block "GitLab was not checked during pre"
+		return 1
+	fi
+	for name in "${GITLAB_APPS[@]}" "${GITLAB_DEPS[@]}"; do
+		if ! grep -q "^run: /opt/gitlab/service/$name:" "$PRE_DIR/gitlab-sv.txt"; then
+			note_block "GitLab pre did not show $name running. Check the service layout."
+			return 1
+		fi
+	done
+	gitlab_require_state run "${GITLAB_DEPS[@]}"
+}
+
+gitlab_sidekiq_idle() {
+	local counts
+	# Sidekiq can log its Redis connection to stdout before printing the counts.
+	if ! counts="$(timeout 180 sudo /opt/gitlab/bin/gitlab-rails runner \
+		'require "sidekiq/api"; s = Sidekiq::Stats.new; puts "busy=#{s.workers_size} enqueued=#{s.enqueued}"' \
+		2>"$ARTIFACT_DIR/gitlab-sidekiq.err" | grep -Ex 'busy=[0-9]+ enqueued=[0-9]+')"; then
+		note_block "No reliable Sidekiq counts from gitlab-rails runner. Check gitlab-sidekiq.err"
+		return 1
+	fi
+	if [[ "$counts" != "busy=0 enqueued=0" ]]; then
+		note_block "Sidekiq $counts. Drain jobs before backup."
+		return 1
+	fi
+	note_pass "Sidekiq $counts"
+}
+
+gitlab_prepare() {
+	local name
+	gitlab_maintenance_baseline || return 0
+	gitlab_require_state run "${GITLAB_APPS[@]}" || return 0
+	gitlab_sidekiq_idle || return 0
+	for name in "${GITLAB_APPS[@]}"; do
+		if ! sudo /opt/gitlab/embedded/bin/sv -w 60 stop "/opt/gitlab/service/$name"; then
+			note_block "Could not stop GitLab $name"
+			break
+		fi
+	done
+	# A job can enter the queue while the application services are stopping.
+	((CHECK_BLOCK)) || gitlab_sidekiq_idle
+	printf '\nAfter stop attempts\n' >>"$ARTIFACT_DIR/gitlab-sv.txt"
+	gitlab_require_state down "${GITLAB_APPS[@]}"
+	gitlab_require_state run "${GITLAB_DEPS[@]}"
+	if ((CHECK_BLOCK == 0)); then
+		note_pass "GitLab application services stopped. PostgreSQL, Redis and Gitaly are running."
+	else
+		info "Do not start backup. Inspect gitlab-sv.txt and use resume to restore services before retrying."
+	fi
+}
+
+gitlab_resume() {
+	local i name
+	gitlab_maintenance_baseline || return 0
+	# sv start leaves services already started by the RPM running.
+	for ((i = ${#GITLAB_APPS[@]} - 1; i >= 0; i--)); do
+		name="${GITLAB_APPS[i]}"
+		if ! sudo /opt/gitlab/embedded/bin/sv -w 60 start "/opt/gitlab/service/$name"; then
+			note_block "Could not start GitLab $name. Check gitlab-sv.txt before retrying."
+			break
+		fi
+	done
+	printf '\nAfter start attempts\n' >>"$ARTIFACT_DIR/gitlab-sv.txt"
+	gitlab_require_state run "${GITLAB_APPS[@]}" "${GITLAB_DEPS[@]}" || return 0
+	info "Waiting for GitLab readiness"
+	gitlab_readiness
+}

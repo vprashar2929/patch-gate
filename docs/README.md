@@ -178,15 +178,35 @@ reboot. Let them finish before another upgrade. Check `gitlab-migrations.txt`
 and `gitlab-background-migrations.txt` for details. If a command fails or its
 output is unclear, verify the result manually before proceeding.
 
-Check free space for the full backup. The script requires 2 GiB on `/var`,
-but the archives may need more.
+For a **single-node Linux package** installation, pause runners and scheduled
+pipelines, then let jobs and uploads finish. Block external writes, including
+Git over SSH, HTTP, API and Registry pushes, through the upgrade and reboot.
+Use controls that survive service restarts. Check space for the full backup.
+The 2 GiB minimum on `/var` may be insufficient.
 
 ```bash
+./va-check.sh prepare "${PRE:?Set PRE first}" --role gitlab &&
 ./va-check.sh backup --role gitlab
 ```
 
-Verify the registry database dump, configuration archive and application
-archive listed in `gitlab-backup-paths.txt` before upgrading.
+`prepare` checks the baseline and live services, then stops nginx, Workhorse,
+KAS, Puma, Registry and Sidekiq. PostgreSQL, Redis and Gitaly must stay up.
+It uses `gitlab-rails runner` to require zero busy and queued Sidekiq jobs
+before and after shutdown. A failure can leave services stopped. Inspect
+`gitlab-sv.txt` and use `resume` to recover before retrying.
+
+`backup` alone never changes service state. Verify all three archives listed
+in `gitlab-backup-paths.txt` and their off-host copies. Install the approved
+GitLab RPM manually, then restore services **before OS patching**.
+
+```bash
+./va-check.sh resume "$PRE" --role gitlab &&
+./va-check.sh pre --role gitlab
+```
+
+`resume` waits for readiness. Let migrations finish and repeat the GitLab
+check if needed. Keep the original `PRE` for `post`. Reopen access and resume
+runners only after post-reboot validation.
 
 ## Kafka
 
