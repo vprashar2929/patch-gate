@@ -444,7 +444,10 @@ gitlab_sidekiq_idle() {
 		note_block "Sidekiq $counts. Drain jobs before backup."
 		return 1
 	fi
-	note_pass "Sidekiq $counts"
+	if ! note_pass "Sidekiq $counts"; then
+		note_block "Could not record Sidekiq counts in results.tsv"
+		return 1
+	fi
 }
 
 gitlab_prepare() {
@@ -481,8 +484,10 @@ gitlab_resume() {
 			break
 		fi
 	done
+	if ((CHECK_BLOCK == 0)); then
+		info "Waiting for GitLab readiness"
+		gitlab_readiness
+	fi
 	printf '\nAfter start attempts\n' >>"$ARTIFACT_DIR/gitlab-sv.txt"
-	gitlab_require_state run "${GITLAB_APPS[@]}" "${GITLAB_DEPS[@]}" || return 0
-	info "Waiting for GitLab readiness"
-	gitlab_readiness
+	gitlab_require_state run "${GITLAB_APPS[@]}" "${GITLAB_DEPS[@]}"
 }
