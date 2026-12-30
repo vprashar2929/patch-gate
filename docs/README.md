@@ -171,10 +171,10 @@ and checks the original listeners.
 
 `pre` and `post` report the installed EE or CE RPM and the running local
 PostgreSQL version. Compare them with the approved versions for this host.
-They check schema migrations through Workhorse at `/health_check/migrations`
-and query each distinct local PostgreSQL database in the package's
-`database.yml` for background migrations. An inconclusive check falls back
-to `gitlab-rake`.
+They check schema migrations through Workhorse at `/health_check/migrations`.
+If the request times out, they retry once. Each attempt has a 30-second limit.
+The background migration check queries each distinct local PostgreSQL database
+in the package's `database.yml`.
 
 Both phases block on a failed migration health check, unapplied schema
 migrations or failed background migrations.
@@ -184,9 +184,9 @@ and `gitlab-background-migrations.txt` for details. If a command fails or its
 output is unclear, verify the result manually before proceeding.
 
 `pre` also reports Sidekiq activity without stopping services. Busy or queued
-jobs are normal here. The script reads the local GitLab exporter at
-`127.0.0.1:9168/sidekiq` and falls back to `gitlab-rails runner` if the
-endpoint is unavailable. Confirm the exporter monitors GitLab's queue Redis.
+jobs are normal here. Confirm the local GitLab exporter at
+`127.0.0.1:9168/sidekiq` monitors the Redis instance used by Sidekiq.
+Missing or ambiguous counts trigger REVIEW during `pre` and block `prepare`.
 
 For a **single-node Linux package** installation, pause runners and scheduled
 pipelines, then let jobs and uploads finish. Block external writes, including
