@@ -23,7 +23,8 @@ gitlab_matches() {
 gitlab_collect() {
 	gitlab_services
 	gitlab_versions
-	gitlab_migrations
+	gitlab_schema_migrations
+	gitlab_background_migrations
 }
 
 gitlab_services() {
@@ -112,48 +113,88 @@ gitlab_versions() {
 	fi
 }
 
-gitlab_migrations() {
-	local rake=/opt/gitlab/bin/gitlab-rake pending schema_rc=0 bg_rc=0
-	local schema="$ARTIFACT_DIR/gitlab-migrations" bg="$ARTIFACT_DIR/gitlab-background-migrations"
+gitlab_schema_migrations() {
+	local schema="$ARTIFACT_DIR/gitlab-migrations" attempt rc reply
+	for attempt in 1 2; do
+		rc=0
+		sudo curl -q --noproxy '*' --unix-socket /var/opt/gitlab/gitlab-workhorse/sockets/socket \
+			-sS --connect-timeout 5 --max-time 30 -w '\nHTTP %{http_code}\n' \
+			http://localhost/health_check/migrations >"$schema.txt" 2>>"$schema.err" || rc=$?
+		# Check for an explicit failure even if the response timed out.
+		if grep -Eiq '^health_check failed|migrations are pending|PendingMigrationError' "$schema.txt"; then
+			note_block "GitLab migration health check failed. See gitlab-migrations.txt"
+			return 0
+		fi
+		((rc == 28 && attempt == 1)) || break
+		info "GitLab migration check timed out. Retrying once."
+	done
 
-	# Partial output can prove a migration is unfinished, but cannot prove success.
-	timeout 180 sudo "$rake" db:migrate:status >"$schema.txt" 2>"$schema.err" || schema_rc=$?
-	if grep -Eq '^[[:space:]]*down([[:space:]]|$)' "$schema.txt"; then
-		note_block "GitLab has unapplied schema migrations. See gitlab-migrations.txt"
-	elif ((schema_rc)); then
-		note_review "could not check GitLab schema migrations. See gitlab-migrations.err"
-	elif awk '$2 ~ /^[0-9]+$/ { rows++; if ($1 != "up") bad=1 } END { exit (!rows || bad) }' "$schema.txt"; then
-		note_pass "GitLab schema migrations are up"
+	reply="$(cat "$schema.txt")"
+	if ((rc == 0)) && [[ "$reply" == $'success\nHTTP 200' || "$reply" == $'success\n\nHTTP 200' ]]; then
+		note_pass "GitLab schema migrations are up (Workhorse)"
 	else
-		note_review "unrecognized GitLab schema migration status. See gitlab-migrations.txt"
+		note_review "Could not verify GitLab schema migrations via Workhorse. See gitlab-migrations.txt and gitlab-migrations.err"
+	fi
+}
+
+# Only the bundled PostgreSQL socket is supported. Main and CI can share a database.
+gitlab_local_databases() {
+	sudo awk '
+		/^production: *$/ { production++ }
+		/^  [^ ]/ {
+			if ($0 !~ /^  [a-zA-Z0-9_]+: *$/) exit 1
+			sections++
+			if ($1 == "main:") main++
+		}
+		$1 == "database:" {
+			if (NF != 2 || $2 !~ /^[a-zA-Z0-9_-]+$/) exit 1
+			names++
+			if (!seen[$2]++) print $2
+		}
+		$1 == "host:" { gsub(/["\047]/, "", $2); if ($2 == "/var/opt/gitlab/postgresql") hosts++ }
+		$1 == "port:" && $2 == "5432" { ports++ }
+		END { if (production != 1 || main != 1 || names != sections || hosts != sections || ports != sections) exit 1 }
+	' /var/opt/gitlab/gitlab-rails/etc/database.yml
+}
+
+gitlab_background_migrations() {
+	local bg="$ARTIFACT_DIR/gitlab-background-migrations" databases db counts pending=0 failed=0 incomplete=0
+	if ! databases="$(gitlab_local_databases 2>"$bg.err")" || [[ -z "$databases" ]]; then
+		note_review "Could not identify GitLab databases using /var/opt/gitlab/postgresql on port 5432. Check database.yml"
+		return 0
 	fi
 
-	timeout 180 sudo "$rake" gitlab:background_migrations:list >"$bg.txt" 2>"$bg.err" || bg_rc=$?
-	pending="$(awk -F '[[:space:]]*[|][[:space:]]*' '
-		$1 == "id" && $4 == "status" { header=1; next }
-		/^[-|]+$/ || /^[[:space:]]*$/ { next }
-		NF != 5 || $1 !~ /_[0-9]+$/ || !$4 { bad=1; next }
-		{ rows++ }
-		$4 == "failed" { failed=$1 }
-		$4 != "finished" && $4 != "finalized" { pending++ }
-		END {
-			if (failed) print "failed " failed
-			else if (pending) print pending
-			else if (header && rows && !bad) print 0
+	# GitLab statuses 3 and 6 are finished and finalized. Status 4 is failed.
+	# A failed query can still report unfinished work, but cannot prove completion.
+	while IFS= read -r db; do
+		counts="$(timeout 30 sudo -u gitlab-psql /opt/gitlab/embedded/bin/psql -XAtw \
+			-h /var/opt/gitlab/postgresql -p 5432 -d "$db" -v ON_ERROR_STOP=1 \
+			-c 'SELECT count(*) FILTER (WHERE status NOT IN (3,6) OR status IS NULL),
+			           count(*) FILTER (WHERE status = 4) FROM batched_background_migrations' \
+			2>>"$bg.err")" || {
+			echo "PostgreSQL query for $db exited with status $?" >>"$bg.err"
+			incomplete=1
 		}
-	' "$bg.txt")" || pending=""
-	if [[ "$pending" == failed* ]]; then
-		note_block "GitLab background migration ${pending#failed } failed. See gitlab-background-migrations.txt"
-	elif [[ "$VA_PHASE" == pre && "$pending" =~ ^[1-9] ]]; then
+		if [[ "$counts" =~ ^(0|[1-9][0-9]*)\|(0|[1-9][0-9]*)$ ]]; then
+			pending=$((pending + BASH_REMATCH[1]))
+			failed=$((failed + BASH_REMATCH[2]))
+			printf '%s unfinished=%s failed=%s\n' "$db" "${counts%|*}" "${counts#*|}" >>"$bg.txt"
+		else
+			echo "Could not read background migrations for $db" >>"$bg.err"
+			incomplete=1
+		fi
+	done <<<"$databases"
+
+	if ((failed)); then
+		note_block "GitLab background migrations failed ($failed). See gitlab-background-migrations.txt"
+	elif ((pending)) && [[ "$VA_PHASE" == pre ]]; then
 		note_block "Unfinished GitLab background migrations ($pending). See gitlab-background-migrations.txt"
-	elif ((bg_rc)); then
-		note_review "could not check GitLab background migrations. See gitlab-background-migrations.err"
-	elif [[ -z "$pending" ]]; then
-		note_review "unrecognized GitLab background migration status. See gitlab-background-migrations.txt"
-	elif [[ "$pending" == 0 ]]; then
-		note_pass "GitLab background migrations are complete"
-	else
+	elif ((incomplete)); then
+		note_review "Could not verify all GitLab background migrations. See gitlab-background-migrations.err"
+	elif ((pending)); then
 		note_review "Unfinished GitLab background migrations ($pending). See gitlab-background-migrations.txt"
+	else
+		note_pass "GitLab background migrations are complete (PostgreSQL)"
 	fi
 }
 
@@ -396,7 +437,17 @@ gitlab_backup() {
 	gitlab_backup_application "$id"
 }
 
-gitlab_pre() { gitlab_collect; }
+gitlab_pre() {
+	local counts
+	gitlab_collect
+	# A live server can have work. Show the source and counts without draining it.
+	if counts="$(gitlab_sidekiq_counts pre)"; then
+		note_pass "Sidekiq counts available (exporter $counts)"
+	else
+		note_review "Could not verify Sidekiq counts. Check gitlab-sidekiq-pre.* before prepare."
+	fi
+}
+
 gitlab_post() { gitlab_collect; }
 
 # Single-node Linux package. Never take service names from an artifact.
@@ -431,20 +482,38 @@ gitlab_maintenance_baseline() {
 	gitlab_require_state run "${GITLAB_DEPS[@]}"
 }
 
+gitlab_sidekiq_counts() {
+	local base="$ARTIFACT_DIR/gitlab-sidekiq-$1"
+	# The exporter reads Sidekiq::Stats from Redis even after Puma stops.
+	curl -q --noproxy '*' -sS --connect-timeout 5 --max-time 15 -w '\nHTTP %{http_code}\n' \
+		http://127.0.0.1:9168/sidekiq 2>"$base.err" |
+		awk '/^sidekiq_(workers_size|jobs_enqueued_size|processes_size)([[:space:]]|[{])|^HTTP /' >"$base.txt" || return 1
+	[[ "$(tail -n 1 "$base.txt")" == 'HTTP 200' ]] || return 1
+
+	# The local exporter serves one unlabelled name/value pair per counter.
+	awk -v stage="$1" '
+		/^HTTP / { next }
+		NF != 2 || $2 !~ /^[0-9]+$/ || $1 ~ /[{]/ || seen[$1]++ { bad=1 }
+		{ value[$1]=$2 }
+		END {
+			if (bad || !seen["sidekiq_workers_size"] || !seen["sidekiq_jobs_enqueued_size"]) exit 1
+			if (stage != "after" && !(value["sidekiq_processes_size"] > 0)) exit 1
+			print "busy=" value["sidekiq_workers_size"] " enqueued=" value["sidekiq_jobs_enqueued_size"]
+		}
+	' "$base.txt"
+}
+
 gitlab_sidekiq_idle() {
 	local counts
-	# Sidekiq can log its Redis connection to stdout before printing the counts.
-	if ! counts="$(timeout 180 sudo /opt/gitlab/bin/gitlab-rails runner \
-		'require "sidekiq/api"; s = Sidekiq::Stats.new; puts "busy=#{s.workers_size} enqueued=#{s.enqueued}"' \
-		2>"$ARTIFACT_DIR/gitlab-sidekiq.err" | grep -Ex 'busy=[0-9]+ enqueued=[0-9]+')"; then
-		note_block "No reliable Sidekiq counts from gitlab-rails runner. Check gitlab-sidekiq.err"
+	if ! counts="$(gitlab_sidekiq_counts "$1")"; then
+		note_block "No reliable Sidekiq counts. Check gitlab-sidekiq-$1.*"
 		return 1
 	fi
 	if [[ "$counts" != "busy=0 enqueued=0" ]]; then
 		note_block "Sidekiq $counts. Drain jobs before backup."
 		return 1
 	fi
-	if ! note_pass "Sidekiq $counts"; then
+	if ! note_pass "Sidekiq $1 shutdown (exporter $counts)"; then
 		note_block "Could not record Sidekiq counts in results.tsv"
 		return 1
 	fi
@@ -454,7 +523,7 @@ gitlab_prepare() {
 	local name
 	gitlab_maintenance_baseline || return 0
 	gitlab_require_state run "${GITLAB_APPS[@]}" || return 0
-	gitlab_sidekiq_idle || return 0
+	gitlab_sidekiq_idle before || return 0
 	for name in "${GITLAB_APPS[@]}"; do
 		if ! sudo /opt/gitlab/embedded/bin/sv -w 60 stop "/opt/gitlab/service/$name"; then
 			note_block "Could not stop GitLab $name"
@@ -462,7 +531,7 @@ gitlab_prepare() {
 		fi
 	done
 	# A job can enter the queue while the application services are stopping.
-	((CHECK_BLOCK)) || gitlab_sidekiq_idle
+	((CHECK_BLOCK)) || gitlab_sidekiq_idle after
 	printf '\nAfter stop attempts\n' >>"$ARTIFACT_DIR/gitlab-sv.txt"
 	gitlab_require_state down "${GITLAB_APPS[@]}"
 	gitlab_require_state run "${GITLAB_DEPS[@]}"
