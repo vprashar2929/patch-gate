@@ -171,12 +171,22 @@ and checks the original listeners.
 
 `pre` and `post` report the installed EE or CE RPM and the running local
 PostgreSQL version. Compare them with the approved versions for this host.
+They check schema migrations through Workhorse at `/health_check/migrations`
+and query each distinct local PostgreSQL database in the package's
+`database.yml` for background migrations. An inconclusive check falls back
+to `gitlab-rake`.
 
-Both phases block on unapplied schema migrations or failed background migrations.
+Both phases block on a failed migration health check, unapplied schema
+migrations or failed background migrations.
 Other unfinished background migrations block `pre` and trigger REVIEW after
 reboot. Let them finish before another upgrade. Check `gitlab-migrations.txt`
 and `gitlab-background-migrations.txt` for details. If a command fails or its
 output is unclear, verify the result manually before proceeding.
+
+`pre` also reports Sidekiq activity without stopping services. Busy or queued
+jobs are normal here. The script reads the local GitLab exporter at
+`127.0.0.1:9168/sidekiq` and falls back to `gitlab-rails runner` if the
+endpoint is unavailable. Confirm the exporter monitors GitLab's queue Redis.
 
 For a **single-node Linux package** installation, pause runners and scheduled
 pipelines, then let jobs and uploads finish. Block external writes, including
@@ -191,7 +201,7 @@ The 2 GiB minimum on `/var` may be insufficient.
 
 `prepare` checks the baseline and live services, then stops nginx, Workhorse,
 KAS, Puma, Registry and Sidekiq. PostgreSQL, Redis and Gitaly must stay up.
-It uses `gitlab-rails runner` to require zero busy and queued Sidekiq jobs
+It requires fresh, reliable counts of zero busy and queued Sidekiq jobs
 before and after shutdown. A failure can leave services stopped. Inspect
 `gitlab-sv.txt` and use `resume` to recover before retrying.
 
